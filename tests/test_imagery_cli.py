@@ -211,12 +211,17 @@ class ConfigTests(unittest.TestCase):
     def test_file_stage_previews_do_not_mount(self):
         """Metadata and manifest previews only print derived paths."""
         for module in (METADATA, MANIFESTS):
-            with patch.object(imagery_cli, "mount_bucket") as mount:
+            with (
+                patch.object(imagery_cli, "mount_bucket") as mount,
+                patch("google.cloud.storage.Client") as storage_client,
+            ):
                 with redirect_stdout(io.StringIO()) as output:
                     module.main([
                         "--deployment-name", "calanus-20261007", "--dry-run",
                     ])
                 mount.assert_not_called()
+                if module is METADATA:
+                    storage_client.assert_not_called()
                 self.assertIn("calanus-20261007", output.getvalue())
 
     def test_command_exit_codes_and_streams(self):
@@ -663,6 +668,36 @@ class RunIntegrationTests(unittest.TestCase):
 class FileTests(unittest.TestCase):
     """Check metadata formats and explicit existing/partial-output behavior."""
 
+    def test_stream_metadata_matches_local_path_metadata(self):
+        """Pillow extraction from streams keeps the existing result shapes."""
+        from PIL import Image
+
+        from esdglider import imagery
+
+        with tempfile.TemporaryDirectory() as directory:
+            image_path = Path(directory) / "dir1" / "one.png"
+            image_path.parent.mkdir()
+            Image.new("RGB", (4, 3)).save(image_path)
+            deployment_name = "calanus-20261007"
+
+            expected_deployment = imagery.extract_deployment_metadata(
+                image_path, deployment_name,
+            )
+            with image_path.open("rb") as image_file:
+                actual_deployment = (
+                    imagery.extract_deployment_metadata_from_stream(
+                        image_file, deployment_name, image_path.name,
+                    )
+                )
+            self.assertEqual(actual_deployment, expected_deployment)
+
+            expected_image = imagery.extract_image_metadata(image_path)
+            with image_path.open("rb") as image_file:
+                actual_image = imagery.extract_image_metadata_from_stream(
+                    image_file, image_path.name, image_path.parent.name,
+                )
+            self.assertEqual(actual_image, expected_image)
+
     def test_publish_refuses_existing_file(self):
         """Exclusive output creation preserves existing content."""
         with tempfile.TemporaryDirectory() as directory:
@@ -678,58 +713,135 @@ class FileTests(unittest.TestCase):
 
     def test_metadata_formats_and_failure_staging(self):
         """Extraction preserves JSON shapes and does not publish on failure."""
-        with tempfile.TemporaryDirectory() as directory:
-            deployment = Path(directory) / "deployment.json"
-            images = Path(directory) / "images.jsonl"
-            fake_imagery = types.ModuleType("esdglider.imagery")
-            fake_imagery.extract_deployment_metadata = MagicMock(
-                return_value={"deployment": "calanus-20261007"},
+        class FakeBlob:
+            """In-memory stand-in for a readable or writable GCS object."""
+
+            def __init__(self, name):
+                self.name = name
+                self.contents = None
+                self.upload_kwargs = None
+
+            def open(self, mode, *, chunk_size):
+                self.chunk_size = chunk_size
+                return io.BytesIO(b"image")
+
+            def exists(self):
+                return self.contents is not None
+
+            def upload_from_filename(self, filename, **kwargs):
+                self.contents = Path(filename).read_bytes()
+                self.upload_kwargs = kwargs
+
+        fake_imagery = types.ModuleType("esdglider.imagery")
+        fake_imagery.extract_deployment_metadata_from_stream = MagicMock(
+            return_value={"deployment": "calanus-20261007"},
+        )
+        fake_imagery.extract_image_metadata_from_stream = MagicMock(
+            side_effect=lambda image_file, image_name, parent_name: {
+                "n": image_name, "p": parent_name,
+            },
+        )
+        image_blobs = [
+            FakeBlob("2026/calanus-20261007/images/dir1/one.jpg"),
+            FakeBlob("2026/calanus-20261007/images/dir2/two.jpg"),
+        ]
+        deployment = FakeBlob("metadata/deployment.json")
+        images = FakeBlob("metadata/images.jsonl")
+        with (
+            patch.dict(sys.modules, {"esdglider.imagery": fake_imagery}),
+            patch("esdglider.imagery", fake_imagery, create=True),
+        ):
+            METADATA.run_pipeline(
+                image_blobs, "calanus-20261007", deployment, images,
             )
-            fake_imagery.extract_image_metadata = MagicMock()
-            executor = MagicMock()
-            executor.__enter__.return_value.map.return_value = iter([
-                {"n": "one.jpg", "p": "dir1"}, {"error": "invalid image"},
-            ])
-            with patch.dict(sys.modules, {"esdglider.imagery": fake_imagery}):
-                with patch("esdglider.imagery", fake_imagery, create=True):
-                    with patch.object(
-                        METADATA, "ProcessPoolExecutor", return_value=executor,
-                    ):
-                        METADATA.run_pipeline(
-                            [Path("one.jpg"), Path("two.jpg")],
-                            "calanus-20261007", deployment, images,
-                        )
-                        self.assertEqual(
-                            json.loads(deployment.read_text()),
-                            {"deployment": "calanus-20261007"},
-                        )
-                        self.assertEqual(
-                            [
-                                json.loads(line)
-                                for line in images.read_text().splitlines()
-                            ],
-                            [
-                                {"n": "one.jpg", "p": "dir1"},
-                                {"error": "invalid image"},
-                            ],
-                        )
-                        with self.assertRaises(FileExistsError):
-                            METADATA.run_pipeline(
-                                [Path("one.jpg")], "calanus-20261007",
-                                deployment, images,
-                            )
-                        executor.__enter__.return_value.map.side_effect = (
-                            ValueError("broken")
-                        )
-                        with self.assertRaises(ValueError):
-                            METADATA.run_pipeline(
-                                [Path("one.jpg")], "calanus-20261007",
-                                deployment, images, overwrite=True,
-                            )
-                        self.assertEqual(
-                            json.loads(deployment.read_text()),
-                            {"deployment": "calanus-20261007"},
-                        )
+            self.assertEqual(
+                json.loads(deployment.contents),
+                {"deployment": "calanus-20261007"},
+            )
+            self.assertEqual(
+                [
+                    json.loads(line)
+                    for line in images.contents.decode().splitlines()
+                ],
+                [
+                    {"n": "one.jpg", "p": "dir1"},
+                    {"n": "two.jpg", "p": "dir2"},
+                ],
+            )
+            self.assertEqual(
+                deployment.upload_kwargs, {"if_generation_match": 0},
+            )
+            self.assertEqual(
+                images.upload_kwargs, {"if_generation_match": 0},
+            )
+            self.assertTrue(all(
+                blob.chunk_size == METADATA.IMAGE_READ_CHUNK_SIZE
+                for blob in image_blobs
+            ))
+            with self.assertRaises(FileExistsError):
+                METADATA.run_pipeline(
+                    image_blobs, "calanus-20261007", deployment, images,
+                )
+
+            deployment.contents = b'{"previous": true}'
+            images.contents = b'{"previous": true}\n'
+            fake_imagery.extract_image_metadata_from_stream.side_effect = (
+                ValueError("broken")
+            )
+            with self.assertRaises(ValueError):
+                METADATA.run_pipeline(
+                    image_blobs, "calanus-20261007", deployment, images,
+                    overwrite=True,
+                )
+            self.assertEqual(deployment.contents, b'{"previous": true}')
+            self.assertEqual(images.contents, b'{"previous": true}\n')
+
+    def test_metadata_uses_gcs_objects_without_mounting(self):
+        """Metadata lists and publishes objects without mounting either bucket."""
+        image_bucket = MagicMock()
+        metadata_bucket = MagicMock()
+        client = MagicMock()
+        client.bucket.side_effect = [image_bucket, metadata_bucket]
+        image_blobs = [
+            types.SimpleNamespace(
+                name="2026/calanus-20261007/images/dir2/two.PNG",
+            ),
+            types.SimpleNamespace(
+                name="2026/calanus-20261007/images/dir1/one.jpg",
+            ),
+            types.SimpleNamespace(
+                name="2026/calanus-20261007/images/dir1/readme.txt",
+            ),
+        ]
+        image_bucket.list_blobs.return_value = image_blobs
+        deployment_blob = MagicMock()
+        image_metadata_blob = MagicMock()
+        metadata_bucket.blob.side_effect = [
+            deployment_blob, image_metadata_blob,
+        ]
+        with (
+            patch("google.cloud.storage.Client", return_value=client),
+            patch.object(imagery_cli, "mount_bucket") as mount,
+            patch.object(METADATA, "run_pipeline") as run_pipeline,
+        ):
+            METADATA.main(["--deployment-name", "calanus-20261007"])
+
+        mount.assert_not_called()
+        image_bucket.list_blobs.assert_called_once_with(
+            prefix="2026/calanus-20261007/images/",
+        )
+        self.assertEqual(
+            run_pipeline.call_args.args[0],
+            [image_blobs[1], image_blobs[0]],
+        )
+        metadata_bucket.blob.assert_any_call(
+            "2026/calanus-20261007/"
+            "calanus-20261007-deployment-metadata.json",
+        )
+        metadata_bucket.blob.assert_any_call(
+            "2026/calanus-20261007/"
+            "calanus-20261007-image-metadata.jsonl",
+        )
 
     def test_generate_manifest_contents(self):
         """The command preserves the existing manifest format and image URIs."""

@@ -33,9 +33,8 @@ configuration file which lives in the cloud created by Sam, not the shared deplo
 
 ## Prerequisites
 
-1. Use a Linux environment with `gcsfuse` available for the file-generation
-   stages. For the lab-managed workstation setup, see the
-   [workstation guide](https://github.com/SWFSC/glider-lab/blob/main/gcs-scripts/linux-workstation-ml-dag.md):
+1. Use a Linux environment with `gcsfuse` available for manifest generation. For the lab-managed workstation setup, see
+   the [workstation guide](https://github.com/SWFSC/glider-lab/blob/main/gcs-scripts/linux-workstation-ml-dag.md):
    ```sh
    bash ~/install_gcsfuse.sh
    ```

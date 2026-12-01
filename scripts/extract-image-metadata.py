@@ -1,76 +1,113 @@
 """Extract deployment JSON and image JSONL metadata using shared YAML settings.
 
 Reads images in the imagery bucket at {year}/{deployment}/images/. Writes
-metadata beneath {year}/{deployment}/ in the metadata bucket. Logs go to
-stderr, not the logs bucket. --dry-run prints paths without mounting buckets.
+metadata beneath {year}/{deployment}/ in the metadata bucket. Cloud Storage
+object APIs are used directly; no bucket mounts are required. Logs go to
+stderr, not the logs bucket. --dry-run prints paths without cloud access.
 Existing outputs require --overwrite. Extraction is staged locally before
 publication; failed publication may leave partial outputs requiring inspection.
 """
 
-from concurrent.futures import ProcessPoolExecutor
+from __future__ import annotations
+
 import json
 import logging
-from pathlib import Path
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 from esdglider import imagery_cli
 
+if TYPE_CHECKING:
+    from google.cloud.storage.blob import Blob
+
 logger = logging.getLogger(__name__)
+IMAGE_READ_CHUNK_SIZE = 256 * 1024
+
+
+def _extract_blob_metadata(blob: Blob) -> dict:
+    """Extract one image's metadata through a chunked GCS object reader.
+
+    Args:
+        blob: Cloud Storage image object.
+
+    Returns:
+        Per-image metadata in the existing JSONL shape.
+    """
+    from esdglider import imagery
+
+    image_path = PurePosixPath(blob.name)
+    with blob.open("rb", chunk_size=IMAGE_READ_CHUNK_SIZE) as image_file:
+        return imagery.extract_image_metadata_from_stream(
+            image_file, image_path.name, image_path.parent.name,
+        )
 
 
 def run_pipeline(
-    files: list[Path],
+    image_blobs: list[Blob],
     deployment_name: str,
-    depl_meta_file: Path,
-    img_meta_file: Path,
+    deployment_blob: Blob,
+    image_metadata_blob: Blob,
     num_cores: int | None = None,
     *,
     overwrite: bool = False,
 ) -> None:
-    """Extract metadata locally, then publish the two completed files.
+    """Extract metadata locally, then publish the two completed GCS objects.
 
     Args:
-        files: Nonempty ordered image paths.
+        image_blobs: Nonempty image objects, in deterministic order.
         deployment_name: Deployment identifier.
-        depl_meta_file: Deployment JSON destination.
-        img_meta_file: Image JSONL destination.
+        deployment_blob: Deployment JSON destination.
+        image_metadata_blob: Image JSONL destination.
         num_cores: Positive worker count, or None for the executor default.
         overwrite: Whether existing outputs may be replaced.
 
     Raises:
         ValueError: If images or the worker count are invalid.
-        OSError: If reading, staging, or publication fails.
+        OSError: If local staging fails.
         FileExistsError: If an output exists without overwrite permission.
     """
-    if not files:
+    if not image_blobs:
         raise ValueError("No image files found.")
     if num_cores is not None and (type(num_cores) is not int or num_cores < 1):
         raise ValueError("num_cores must be a positive integer.")
-    imagery_cli.check_outputs(
-        [depl_meta_file, img_meta_file], overwrite=overwrite,
-    )
+    output_blobs = (deployment_blob, image_metadata_blob)
+    if not overwrite:
+        for blob in output_blobs:
+            if blob.exists():
+                raise FileExistsError(
+                    f"{blob.name} exists; inspect it or use --overwrite."
+                )
     from esdglider import imagery
 
     with tempfile.TemporaryDirectory(prefix="image-metadata-") as directory:
         deployment_output = Path(directory) / "deployment.json"
         image_output = Path(directory) / "images.jsonl"
-        metadata = imagery.extract_deployment_metadata(
-            files[0], deployment_name,
-        )
+        first_image = image_blobs[0]
+        with first_image.open(
+            "rb", chunk_size=IMAGE_READ_CHUNK_SIZE,
+        ) as image_file:
+            metadata = imagery.extract_deployment_metadata_from_stream(
+                image_file, deployment_name, first_image.name,
+            )
         with deployment_output.open("w") as stream:
             json.dump(metadata, stream, indent=4)
-        with image_output.open("w", encoding="utf-8") as stream:
-            with ProcessPoolExecutor(max_workers=num_cores) as executor:
-                for result in executor.map(
-                    imagery.extract_image_metadata, files,
-                ):
-                    stream.write(json.dumps(result) + "\n")
-        imagery_cli.publish_file(
-            deployment_output, depl_meta_file, overwrite=overwrite,
-        )
-        imagery_cli.publish_file(
-            image_output, img_meta_file, overwrite=overwrite,
-        )
+        with (
+            image_output.open("w", encoding="utf-8") as stream,
+            ThreadPoolExecutor(max_workers=num_cores) as executor,
+        ):
+            for result in executor.map(_extract_blob_metadata, image_blobs):
+                stream.write(json.dumps(result) + "\n")
+        for output, blob in zip(
+            (deployment_output, image_output), output_blobs,
+        ):
+            if overwrite:
+                blob.upload_from_filename(str(output))
+            else:
+                blob.upload_from_filename(
+                    str(output), if_generation_match=0,
+                )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -81,39 +118,76 @@ def main(argv: list[str] | None = None) -> None:
 
     Raises:
         ValueError: If configuration or discovered input files are invalid.
-        OSError: If configuration, mounts, or metadata cannot be accessed.
+        OSError: If local staging or metadata access fails.
     """
     parser = imagery_cli.create_parser("metadata", __doc__)
     args = parser.parse_args(argv)
     config = imagery_cli.load_config(args)
     imagery_cli.configure_logging()
-    image_paths = config.image_paths()
+    source_prefix = f"{config.year}/{config.deployment_name}/images/"
+    deployment_metadata_name = (
+        f"{config.year}/{config.deployment_name}/"
+        f"{config.deployment_name}-deployment-metadata.json"
+    )
+    image_metadata_name = (
+        f"{config.year}/{config.deployment_name}/"
+        f"{config.deployment_name}-image-metadata.jsonl"
+    )
+    logger.info(
+        "Reading images from gs://%s/%s",
+        config.imagery_bucket, source_prefix,
+    )
+    logger.info(
+        "Writing deployment metadata to gs://%s/%s",
+        config.metadata_bucket, deployment_metadata_name,
+    )
+    logger.info(
+        "Writing image metadata to gs://%s/%s",
+        config.metadata_bucket, image_metadata_name,
+    )
     if args.dry_run:
         print(json.dumps({
-            key: str(image_paths[key])
-            for key in ("imagedir", "deplmetapath", "imgmetapath")
+            "imagedir": f"gs://{config.imagery_bucket}/{source_prefix}",
+            "deplmetapath": (
+                f"gs://{config.metadata_bucket}/{deployment_metadata_name}"
+            ),
+            "imgmetapath": (
+                f"gs://{config.metadata_bucket}/{image_metadata_name}"
+            ),
         }, indent=2))
         return
-    imagery_cli.mount_bucket(config, config.imagery_bucket, read_only=True)
-    imagery_cli.mount_bucket(config, config.metadata_bucket, read_only=False)
+    from google.cloud import storage
+
+    client = storage.Client()
+    image_bucket = client.bucket(config.imagery_bucket)
+    metadata_bucket = client.bucket(config.metadata_bucket)
+    image_blobs = sorted(
+        (
+            blob for blob in image_bucket.list_blobs(prefix=source_prefix)
+            if PurePosixPath(blob.name).suffix.lower()
+            in {".jpg", ".jpeg", ".png"}
+        ),
+        key=lambda blob: blob.name,
+    )
     from esdglider import utils
 
-    files = sorted(
-        path for path in Path(image_paths["imagedir"]).rglob("*")
-        if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png"}
-    )
-    if not files:
-        raise ValueError(f"No images found in {image_paths['imagedir']}.")
-    for path in files:
-        if "checkpoint" in str(path):
+    if not image_blobs:
+        raise ValueError(
+            f"No images found in gs://{config.imagery_bucket}/{source_prefix}."
+        )
+    for blob in image_blobs:
+        if "checkpoint" in blob.name:
             logger.warning(
-                "Questionable image path containing checkpoint: %s", path,
+                "Questionable image path containing checkpoint: %s", blob.name,
             )
-    utils.check_string_length([path.name for path in files])
-    logger.info("Extracting metadata for %d images", len(files))
+    utils.check_string_length([
+        PurePosixPath(blob.name).name for blob in image_blobs
+    ])
+    logger.info("Extracting metadata for %d images", len(image_blobs))
     run_pipeline(
-        files, config.deployment_name,
-        Path(image_paths["deplmetapath"]), Path(image_paths["imgmetapath"]),
+        image_blobs, config.deployment_name,
+        metadata_bucket.blob(deployment_metadata_name),
+        metadata_bucket.blob(image_metadata_name),
         config.num_cores, overwrite=args.overwrite,
     )
 
