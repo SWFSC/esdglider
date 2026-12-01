@@ -10,12 +10,16 @@ publication; failed publication may leave partial outputs requiring inspection.
 
 from __future__ import annotations
 
+import io
 import json
 import logging
+import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
+
+from tqdm import tqdm
 
 from esdglider import imagery_cli
 
@@ -38,7 +42,10 @@ def _extract_blob_metadata(blob: Blob) -> dict:
     from esdglider import imagery
 
     image_path = PurePosixPath(blob.name)
-    with blob.open("rb", chunk_size=IMAGE_READ_CHUNK_SIZE) as image_file:
+    with (
+        blob.open("rb", chunk_size=IMAGE_READ_CHUNK_SIZE) as reader,
+        io.BufferedReader(reader) as image_file,
+    ):
         return imagery.extract_image_metadata_from_stream(
             image_file, image_path.name, image_path.parent.name,
         )
@@ -85,29 +92,52 @@ def run_pipeline(
         deployment_output = Path(directory) / "deployment.json"
         image_output = Path(directory) / "images.jsonl"
         first_image = image_blobs[0]
-        with first_image.open(
-            "rb", chunk_size=IMAGE_READ_CHUNK_SIZE,
-        ) as image_file:
+        with (
+            first_image.open("rb", chunk_size=IMAGE_READ_CHUNK_SIZE) as reader,
+            io.BufferedReader(reader) as image_file,
+        ):
             metadata = imagery.extract_deployment_metadata_from_stream(
                 image_file, deployment_name, first_image.name,
             )
         with deployment_output.open("w") as stream:
             json.dump(metadata, stream, indent=4)
+        total_images = len(image_blobs)
+        logger.info("Extracting per-image metadata for %d images", total_images)
+        interactive = sys.stderr.isatty()
         with (
             image_output.open("w", encoding="utf-8") as stream,
             ThreadPoolExecutor(max_workers=num_cores) as executor,
+            tqdm(
+                total=total_images, desc="Image metadata", unit="image",
+                file=sys.stderr, disable=not interactive,
+            ) as progress,
         ):
-            for result in executor.map(_extract_blob_metadata, image_blobs):
+            progress_interval = (total_images + 9) // 10
+            for completed, result in enumerate(
+                executor.map(_extract_blob_metadata, image_blobs), start=1,
+            ):
                 stream.write(json.dumps(result) + "\n")
+                progress.update(1)
+                if not interactive and (
+                    completed % progress_interval == 0
+                    or completed == total_images
+                ):
+                    logger.info(
+                        "Processed image metadata for %d/%d images (%.0f%%)",
+                        completed, total_images, completed * 100 / total_images,
+                    )
+        logger.info("Metadata staged locally; uploading outputs")
         for output, blob in zip(
             (deployment_output, image_output), output_blobs,
         ):
+            logger.info("Uploading metadata object %s", blob.name)
             if overwrite:
                 blob.upload_from_filename(str(output))
             else:
                 blob.upload_from_filename(
                     str(output), if_generation_match=0,
                 )
+            logger.info("Uploaded metadata object %s", blob.name)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -134,7 +164,7 @@ def main(argv: list[str] | None = None) -> None:
         f"{config.deployment_name}-image-metadata.jsonl"
     )
     logger.info(
-        "Reading images from gs://%s/%s",
+        "Listing image files in gs://%s/%s",
         config.imagery_bucket, source_prefix,
     )
     logger.info(
@@ -169,6 +199,7 @@ def main(argv: list[str] | None = None) -> None:
         ),
         key=lambda blob: blob.name,
     )
+    logger.info("Found %d supported image files", len(image_blobs))
     from esdglider import utils
 
     if not image_blobs:
@@ -183,7 +214,6 @@ def main(argv: list[str] | None = None) -> None:
     utils.check_string_length([
         PurePosixPath(blob.name).name for blob in image_blobs
     ])
-    logger.info("Extracting metadata for %d images", len(image_blobs))
     run_pipeline(
         image_blobs, config.deployment_name,
         metadata_bucket.blob(deployment_metadata_name),

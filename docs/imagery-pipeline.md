@@ -393,7 +393,11 @@ gs://swfscesd-glider-imagery-metadata/{year}/{deployment_name}/{deployment_name}
 ```
 
 Images are sorted to make the first image used for deployment metadata
-repeatable. Per-image metadata retains the existing JSONL format.
+repeatable. Per-image metadata retains the existing JSONL format. Extraction
+buffers image reads to reduce repeated Cloud Storage requests, and shows a
+progress bar on a terminal or periodic counts when stderr is redirected.
+Counts describe locally staged image records; uploads follow after extraction
+finishes.
 
 **Changed behavior:** operational logs now go to stderr, not the cloud logs
 bucket. The old `run_pipeline_bool` setting is replaced by `--dry-run`.

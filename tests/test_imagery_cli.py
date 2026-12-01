@@ -668,6 +668,85 @@ class RunIntegrationTests(unittest.TestCase):
 class FileTests(unittest.TestCase):
     """Check metadata formats and explicit existing/partial-output behavior."""
 
+    def test_metadata_buffers_gcs_header_reads(self):
+        """Buffering preserves image metadata without re-fetching the header."""
+        from google.cloud.storage.fileio import BlobReader
+        from PIL import Image
+
+        from esdglider import imagery
+
+        class FakeImageBlob:
+            """Record range reads while using the real GCS reader."""
+
+            def __init__(self, data, extension):
+                self.name = f"images/dir1/one.{extension}"
+                self.data = data
+                self.size = len(data)
+                self.chunk_size = None
+                self.ranges = []
+
+            def open(self, mode, *, chunk_size):
+                if mode != "rb":
+                    raise ValueError(f"Unexpected mode: {mode}")
+                return BlobReader(self, chunk_size=chunk_size)
+
+            def download_as_bytes(self, *, start, end, **kwargs):
+                self.ranges.append((start, end))
+                return self.data[start:None if end is None else end + 1]
+
+        class FakeOutputBlob:
+            """Collect a staged output instead of uploading it."""
+
+            name = "metadata/output"
+
+            def __init__(self):
+                self.contents = None
+
+            def exists(self):
+                return self.contents is not None
+
+            def upload_from_filename(self, filename, **kwargs):
+                self.contents = Path(filename).read_bytes()
+
+        for extension, image_format in (("png", "PNG"), ("jpg", "JPEG")):
+            for has_exif in (False, True):
+                with self.subTest(format=image_format, has_exif=has_exif):
+                    image = Image.new("RGB", (4, 3))
+                    exif = Image.Exif()
+                    if has_exif:
+                        exif[306] = "2026:10:25 15:59:32"
+                    source = io.BytesIO()
+                    image.save(source, format=image_format, exif=exif)
+                    data = (
+                        source.getvalue() + b"\0" * METADATA.IMAGE_READ_CHUNK_SIZE
+                    )
+                    blob = FakeImageBlob(data, extension)
+                    deployment = FakeOutputBlob()
+                    images = FakeOutputBlob()
+
+                    with io.BytesIO(data) as stream:
+                        expected_deployment = (
+                            imagery.extract_deployment_metadata_from_stream(
+                                stream, "calanus-20261007", blob.name,
+                            )
+                        )
+                    with io.BytesIO(data) as stream:
+                        expected_image = (
+                            imagery.extract_image_metadata_from_stream(
+                                stream, f"one.{extension}", "dir1",
+                            )
+                        )
+                    METADATA.run_pipeline(
+                        [blob], "calanus-20261007", deployment, images,
+                    )
+
+                    self.assertEqual(
+                        json.loads(deployment.contents), expected_deployment,
+                    )
+                    self.assertEqual(json.loads(images.contents), expected_image)
+                    self.assertEqual(len(blob.ranges), 2)
+                    self.assertTrue(all(start == 0 for start, _ in blob.ranges))
+
     def test_stream_metadata_matches_local_path_metadata(self):
         """Pillow extraction from streams keeps the existing result shapes."""
         from PIL import Image
@@ -751,9 +830,22 @@ class FileTests(unittest.TestCase):
             patch.dict(sys.modules, {"esdglider.imagery": fake_imagery}),
             patch("esdglider.imagery", fake_imagery, create=True),
         ):
-            METADATA.run_pipeline(
-                image_blobs, "calanus-20261007", deployment, images,
+            with (
+                redirect_stderr(io.StringIO()) as output,
+                self.assertLogs(METADATA.logger, level="INFO") as logs,
+            ):
+                METADATA.run_pipeline(
+                    image_blobs, "calanus-20261007", deployment, images,
+                )
+            self.assertIn(
+                "Processed image metadata for 2/2 images (100%)",
+                "\n".join(logs.output),
             )
+            self.assertIn(
+                "Processed image metadata for 1/2 images (50%)",
+                "\n".join(logs.output),
+            )
+            self.assertEqual(output.getvalue(), "")
             self.assertEqual(
                 json.loads(deployment.contents),
                 {"deployment": "calanus-20261007"},
@@ -778,6 +870,23 @@ class FileTests(unittest.TestCase):
                 blob.chunk_size == METADATA.IMAGE_READ_CHUNK_SIZE
                 for blob in image_blobs
             ))
+            class TerminalOutput(io.StringIO):
+                """Capture output while reporting an interactive terminal."""
+
+                def isatty(self):
+                    return True
+
+            with (
+                redirect_stderr(TerminalOutput()) as output,
+                self.assertLogs(METADATA.logger, level="INFO") as logs,
+            ):
+                METADATA.run_pipeline(
+                    image_blobs, "calanus-20261007", deployment, images,
+                    overwrite=True,
+                )
+            self.assertIn("100%", output.getvalue())
+            self.assertIn("2/2", output.getvalue())
+            self.assertNotIn("Processed image metadata", "\n".join(logs.output))
             with self.assertRaises(FileExistsError):
                 METADATA.run_pipeline(
                     image_blobs, "calanus-20261007", deployment, images,

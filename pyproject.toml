@@ -29,6 +29,7 @@ dependencies = [
   "pyglider @ git+https://github.com/smwoodman/pyglider.git@main",
   "python-dateutil",
   "pyyaml",
+  "tqdm",
   "xarray",
 ]
 
