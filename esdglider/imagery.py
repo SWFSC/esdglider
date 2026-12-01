@@ -4,6 +4,7 @@ import logging
 import os
 from datetime import datetime
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 import pandas as pd
@@ -230,28 +231,70 @@ def imagery_timeseries(ds, img_paths):
 
 
 def extract_deployment_metadata(image_path: str | Path, deployment_name: str):
+    """Extract deployment-wide metadata from a local image file.
+
+    The result includes the deployment name, image dimensions, format, color
+    mode, and available EXIF tags. Byte-valued EXIF tags are decoded, and
+    rational values are converted to floats.
+
+    Args:
+        image_path: Path to the image used for deployment metadata.
+        deployment_name: Name assigned to the deployment.
+
+    Returns:
+        A dictionary containing ``Deployment``, ``Height``, ``Width``,
+        ``Format``, ``Mode``, and any readable EXIF tags. If the image cannot
+        be read, returns a dictionary with ``file`` and ``error`` fields.
     """
-    Extracts deployment-wide tags, i.e. metadata, from a single image.
+    return _extract_deployment_metadata(
+        image_path, deployment_name, str(image_path),
+    )
 
-    This function was written by Gemini, and adapted by Sam Woodman
 
-    Parameters
-    ----------
-    image_path : str |path
-        The path to the imagery file from which to get 'global', 
-        i.e., deployment-level, metadata
-    deployment_name : str
-        The name of the deployment
+def extract_deployment_metadata_from_stream(
+    image_file: BinaryIO,
+    deployment_name: str,
+    image_name: str,
+):
+    """Extract deployment-wide metadata from an open image stream.
 
-    Returns
-    -------
-    A dictionary with the deployment-level metadata. These data include
-    the EXIF metadata tags from WASSOC, as well as the following:
-        - Deployment name
-        - image height, in pixels
-        - image width, in pixels
-        - image format (e.g., JPEG, PNG)
-        - image mode (e.g., RGB, or L (grayscale))
+    Reads the same dimensions, format, color mode, and EXIF tags as
+    ``extract_deployment_metadata``. This form supports seekable streams,
+    such as Cloud Storage blob readers, without requiring a local image file.
+
+    Args:
+        image_file: Seekable binary stream containing the image.
+        deployment_name: Name assigned to the deployment.
+        image_name: Source image name used in logs and any error result.
+
+    Returns:
+        A dictionary containing ``Deployment``, ``Height``, ``Width``,
+        ``Format``, ``Mode``, and any readable EXIF tags. If the image cannot
+        be read, returns a dictionary with ``file`` and ``error`` fields.
+    """
+    return _extract_deployment_metadata(
+        image_file, deployment_name, image_name,
+    )
+
+
+def _extract_deployment_metadata(
+    image_source: str | Path | BinaryIO,
+    deployment_name: str,
+    image_name: str,
+):
+    """Read deployment metadata from a path or seekable binary stream.
+
+    Opens the image with Pillow, gathers its basic image properties and EXIF
+    tags, and converts values to JSON-compatible forms where needed.
+
+    Args:
+        image_source: Local image path or seekable binary image stream.
+        deployment_name: Name assigned to the deployment.
+        image_name: Source image name for logging and error results.
+
+    Returns:
+        Deployment metadata, or a ``file``/``error`` dictionary if image
+        metadata cannot be read.
     """
     try:
         from PIL import Image
@@ -262,9 +305,9 @@ def extract_deployment_metadata(image_path: str | Path, deployment_name: str):
             "Install it with `pip install pillow`."
         ) from exc
 
-    _log.info("Extracting deployment-level metadata from %s", image_path)
+    _log.info("Extracting deployment-level metadata from %s", image_name)
     try:
-        with Image.open(image_path) as img:            
+        with Image.open(image_source) as img:
             global_metadata = {
                 "Deployment": deployment_name,
                 "Height": img.height,
@@ -288,30 +331,76 @@ def extract_deployment_metadata(image_path: str | Path, deployment_name: str):
 
                 global_metadata[str(tagname)] = value
 
-    except Exception as e: # noqa: BLE001
-        _log.error("Failed to extract global metadata from %s: %s", image_path, e )
-        global_metadata = {"file": image_path, "error": str(e)}    
+    except Exception as exc:  # noqa: BLE001
+        _log.error(
+            "Failed to extract global metadata from %s: %s", image_name, exc,
+        )
+        global_metadata = {"file": image_name, "error": str(exc)}
 
     return global_metadata
 
 
 def extract_image_metadata(image_path: Path):
+    """Extract the image filename, parent directory, and capture time.
+
+    The capture time is read from EXIF ``DateTimeOriginal`` (tag 36867), with
+    ``DateTime`` (tag 306) used as a fallback.
+
+    Args:
+        image_path: Path to the source image.
+
+    Returns:
+        A dictionary with ``n`` (filename), ``p`` (immediate parent
+        directory), and ``dt`` (capture time or ``UNKNOWN``). If the image
+        cannot be read, returns ``n`` and an ``error`` field.
     """
-    Worker function for per-image high-frequency data.
-    
-    This function was written by Gemini, and adapted by Sam Woodman
+    return _extract_image_metadata(
+        image_path, image_path.name, image_path.parent.name,
+    )
 
-    Parameters
-    ----------
-    image_path : Path
-        The path to the imagery file from which to extract metadata
 
-    Returns
-    -------
-    A dictionary with the following image-level key-value pairs:
-        - f: file name
-        - p: directory name
-        - dt: Datetime string, from the tag ID 306 ('Datetime')
+def extract_image_metadata_from_stream(
+    image_file: BinaryIO,
+    image_name: str,
+    parent_name: str,
+):
+    """Extract the image filename, parent directory, and capture time.
+
+    Reads EXIF ``DateTimeOriginal`` (tag 36867), falling back to ``DateTime``
+    (tag 306), from a seekable stream such as a Cloud Storage blob reader.
+
+    Args:
+        image_file: Seekable binary stream containing the image.
+        image_name: Image filename to write to the metadata record.
+        parent_name: Immediate parent directory name to write to the record.
+
+    Returns:
+        A dictionary with ``n`` (filename), ``p`` (immediate parent
+        directory), and ``dt`` (capture time or ``UNKNOWN``). If the image
+        cannot be read, returns ``n`` and an ``error`` field.
+    """
+    return _extract_image_metadata(image_file, image_name, parent_name)
+
+
+def _extract_image_metadata(
+    image_source: Path | BinaryIO,
+    image_name: str,
+    parent_name: str,
+):
+    """Read per-image capture time from a path or seekable binary stream.
+
+    The JSONL record retains the source image's filename and immediate parent
+    directory. Capture time comes from EXIF ``DateTimeOriginal`` (tag 36867),
+    falling back to ``DateTime`` (tag 306).
+
+    Args:
+        image_source: Local image path or seekable binary image stream.
+        image_name: Image filename to include in the record.
+        parent_name: Immediate parent directory name to include in the record.
+
+    Returns:
+        A metadata record with ``n``, ``p``, and ``dt`` fields, or an ``n`` and
+        ``error`` record when image metadata cannot be read.
     """
     try:
         from PIL import Image
@@ -322,7 +411,7 @@ def extract_image_metadata(image_path: Path):
         ) from exc
     
     try:
-        with Image.open(image_path) as img:
+        with Image.open(image_source) as img:
             exifdata = img.getexif()
             
             # Extract just the datetime
@@ -334,13 +423,13 @@ def extract_image_metadata(image_path: Path):
             dt_str = str(dt).strip('\x00') if dt else "UNKNOWN"
 
             return {
-                "n": image_path.name,            # Filename
-                "p": image_path.parent.name,     # Immediate parent directory
+                "n": image_name,
+                "p": parent_name,
                 "dt": dt_str                     # DateTime
             }
         
     except Exception:  # noqa: BLE001
-        return {"n": image_path.name, "error": "failed"}
+        return {"n": image_name, "error": "failed"}
 
 
 def generate_osi_manifest(
