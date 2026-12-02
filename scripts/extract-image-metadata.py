@@ -63,7 +63,8 @@ def run_pipeline(
     """Extract metadata locally, then publish the two completed GCS objects.
 
     Args:
-        image_blobs: Nonempty image objects, in deterministic order.
+        image_blobs: Nonempty image objects, in deterministic order
+                     for reproducibility (consistent jsonl outputs).
         deployment_name: Deployment identifier.
         deployment_blob: Deployment JSON destination.
         image_metadata_blob: Image JSONL destination.
@@ -92,6 +93,7 @@ def run_pipeline(
         deployment_output = Path(directory) / "deployment.json"
         image_output = Path(directory) / "images.jsonl"
         first_image = image_blobs[0]
+        logger.info("Extracting deployment metadata from %s", first_image.name)
         with (
             first_image.open("rb", chunk_size=IMAGE_READ_CHUNK_SIZE) as reader,
             io.BufferedReader(reader) as image_file,
@@ -101,8 +103,9 @@ def run_pipeline(
             )
         with deployment_output.open("w") as stream:
             json.dump(metadata, stream, indent=4)
+        logger.info("Deployment metadata extracted and staged locally at %s", deployment_output)
         total_images = len(image_blobs)
-        logger.info("Extracting per-image metadata for %d images", total_images)
+        logger.info("Extracting per-image metadata for %d images. This may take a while", total_images)
         interactive = sys.stderr.isatty()
         with (
             image_output.open("w", encoding="utf-8") as stream,
@@ -163,18 +166,6 @@ def main(argv: list[str] | None = None) -> None:
         f"{config.year}/{config.deployment_name}/"
         f"{config.deployment_name}-image-metadata.jsonl"
     )
-    logger.info(
-        "Listing image files in gs://%s/%s",
-        config.imagery_bucket, source_prefix,
-    )
-    logger.info(
-        "Writing deployment metadata to gs://%s/%s",
-        config.metadata_bucket, deployment_metadata_name,
-    )
-    logger.info(
-        "Writing image metadata to gs://%s/%s",
-        config.metadata_bucket, image_metadata_name,
-    )
     if args.dry_run:
         print(json.dumps({
             "imagedir": f"gs://{config.imagery_bucket}/{source_prefix}",
@@ -186,7 +177,10 @@ def main(argv: list[str] | None = None) -> None:
             ),
         }, indent=2))
         return
+
+    # import only if it isn't a dry run (avoid unnecessary import)
     from google.cloud import storage
+    from esdglider import utils # pretty heavy bc it uses numpy, pandas, xaray...
 
     client = storage.Client()
     image_bucket = client.bucket(config.imagery_bucket)
@@ -200,7 +194,6 @@ def main(argv: list[str] | None = None) -> None:
         key=lambda blob: blob.name,
     )
     logger.info("Found %d supported image files", len(image_blobs))
-    from esdglider import utils
 
     if not image_blobs:
         raise ValueError(
