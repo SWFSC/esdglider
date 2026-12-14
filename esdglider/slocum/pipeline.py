@@ -6,8 +6,12 @@ import ast
 import logging
 import math
 import os
+import shutil
+import subprocess
 import tempfile
+from datetime import datetime
 from importlib import metadata
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -18,29 +22,28 @@ import xarray as xr
 import yaml
 
 import esdglider.profiles as prof
-from esdglider import paths, plots, qartod, utils
+from esdglider import defaults, paths, qartod, utils
 from esdglider.slocum import core
-from esdglider.slocum.core import time_encoding
 
 _log = logging.getLogger(__name__)
 
 
 """
 Glider values for ESD slocum pipeline
-Note that depth bins will be defined by `np.arange(0, depth_max, i)`,
-where i is in element of bin_size
+Note that depth bins will be defined by `np.arange(0, DEPTH_MAX, i)`,
+where i is in element of BIN_SIZES
 
-bin_size: list
-    a list of the gridded depth bin sizes
-depth_max: float
+BIN_SIZES: list (integer)
+    a list of the (integer) gridded depth bin sizes 
+DEPTH_MAX: float
     The maximum value to use when making depth bins
-maxgap_esd : float
+MAXGAP_SECONDS: float
     The maximum allowed gap (in seconds) for ESD processing.
 """
 
-bin_size = [1, 5]
-depth_max = 1200.1
-maxgap_esd = 60
+BIN_SIZES = [1, 5]
+DEPTH_MAX = 1200.1
+MAXGAP_SECONDS = 60
 
 
 def generate_timeseries(
@@ -56,7 +59,7 @@ def generate_timeseries(
     run_qc: bool = False,
     file_info: str | None = None,
     binary_search: str | None = None,
-    maxgap: int | None = None,
+    maxgap: int = MAXGAP_SECONDS,
     prof_args: dict | None = None,
 ) -> dict:
     """
@@ -99,9 +102,9 @@ def generate_timeseries(
     binary_search : str | None, optional
         The search pattern for binary files.
         If None (default), will default to all uncompressed binary files
-    maxgap : int | None, optional
+    maxgap : int, optional
         The maximum allowed gap (in seconds) for interpolation. 
-        If None (default), will use the module's maxgap_esd value.
+        By default, will use the module's MAXGAP_SECONDS value.
     prof_args : dict | None, optional
         named optional arguments, passed to esdglider.profiles.findProfiles
 
@@ -117,6 +120,26 @@ def generate_timeseries(
     ancdir = glider_paths["ancillarydir"]
 
     deployment = pgutils._get_deployment(deploymentyaml)
+    start_date = deployment["metadata"].get("start_date", None)
+    if start_date is None:
+        _log.warning(
+            "start_date is not specified in deployment metadata. "
+            "All valid timestamps will be kept"
+        )
+    elif isinstance(start_date, datetime):
+        _log.debug("start_date read as datetime object - convert back to str")
+        start_date = (start_date.replace(tzinfo=None).isoformat() + "Z")
+    else:
+        if utils.parse_iso8601(start_date) is None:
+            _log.error(
+                "start_date (%s) is not in a valid ISO 8601 format in "
+                "deployment metadata",
+                start_date
+            )
+            raise ValueError(
+                "start_date is provided, but is not in a "
+                "valid ISO 8601 format in deployment metadata"
+            )
 
     # Check mode, set binary_search regex. Use uncompressed by default
     if mode == "delayed":
@@ -128,10 +151,6 @@ def generate_timeseries(
     else:
         _log.error("mode must be either 'rt' or 'delayed'")
         raise ValueError("mode must be either 'rt' or 'delayed'")
-
-    # Set defaults
-    if maxgap is None:
-        maxgap = maxgap_esd
 
     if prof_args is None:
         prof_args = {}
@@ -146,8 +165,14 @@ def generate_timeseries(
     if write_sci and sci_use_m_depth: 
         deployment = pgutils._get_deployment(deploymentyaml)
         if not "m_depth" in deployment['netcdf_variables']:
-            _log.error("If using sci_use_m_depth, m_depth variable must be in deployment netcdf_variables")
-            raise ValueError("m_depth variable is required in deployment netcdf_variables for sci_use_m_depth")
+            _log.error(
+                "If using sci_use_m_depth, m_depth variable "
+                "must be in deployment netcdf_variables"
+            )
+            raise ValueError(
+                "m_depth variable is required in deployment "
+                "netcdf_variables for sci_use_m_depth"
+            )
 
     # If writing any, remove plots
     if write_raw or write_eng or write_sci:
@@ -167,7 +192,10 @@ def generate_timeseries(
     prof_summ_path = glider_paths["profsummpath"]
 
     if write_raw:
-        utils.rmtree(glider_paths["outdir"]) #raw: remove all
+        # Remove relevant files
+        _clear_raw_ts(glider_paths, mode)
+
+        # Make directories, if necessary
         utils.makedirs_pass(rawdir)
         utils.makedirs_pass(ancdir)
 
@@ -189,28 +217,28 @@ def generate_timeseries(
             prof_args=prof_args,
         )
 
-        # Run postprocessing
-        _log.info(f"Post-processing raw timeseries: {outname_tsraw}")
+        _log.info("Post-processing raw timeseries: %s", outname_tsraw)
         tsraw = xr.load_dataset(outname_tsraw)
 
+        # Attributes
+        processing_level_l0 = (
+            "Raw Slocum glider time-series dataset from the native "
+            "data file format. "
+            "Level 0 (L0) processed data timeseries; no corrections, "
+            "data screening, or quality control provided."
+        )
         tsraw = postproc_attrs(
             tsraw, 
             mode, 
             file_info=file_info,
-        )
-        tsraw.attrs["comment"] = utils.append_string(
-            tsraw.attrs["comment"], 
-            (
-                "The variable names for this raw dataset are the glider "
-                + "sensor names. See the relevant masterdata file "
-                + "for sensor name details"
-            ), 
+            start_date=start_date, 
+            processing_level=processing_level_l0,
         )
 
         tsraw.to_netcdf(
             outname_tsraw, 
             mode="w", 
-            encoding={'time': time_encoding}
+            encoding={'time': core.TIME_ENCODING}, 
         )
 
         # Save profile summary, get profile index attributes
@@ -263,8 +291,10 @@ def generate_timeseries(
     # Eng Timeseries
 
     if write_eng:
-        # Delete previous files before starting run
-        utils.remove_file(outname_tseng)
+        # Remove relevant files
+        _clear_eng_ts(glider_paths)
+
+        # Make directories, if necessary
         utils.makedirs_pass(tsdir)
 
         # Engineering - uses m_depth as time base
@@ -278,7 +308,7 @@ def generate_timeseries(
             fnamesuffix=f"-{mode}-eng",
             time_base="m_depth",
             profile_filt_time=None,  # type: ignore
-            maxgap=maxgap_esd,
+            maxgap=maxgap,
         )
 
         _log.info(f"Post-processing engineering timeseries: {outname_tseng}")
@@ -288,6 +318,7 @@ def generate_timeseries(
             mode, 
             maxgap, 
             file_info=file_info,
+            start_date=start_date, 
             prof_summ=prof_summ,
             prof_index_attrs=prof_index_attrs,
         )
@@ -296,16 +327,17 @@ def generate_timeseries(
             outname_tseng, 
             deployment, 
             mode='w',
-            encoding={'time': time_encoding},
+            encoding={'time': core.TIME_ENCODING},
         )
         del tseng
 
     # --------------------------------------------
     # Sci Timeseries
     if write_sci:
-        # Since gridded depend on ts, also delete gridded
-        utils.remove_file(outname_tssci)
-        utils.rmtree(glider_paths["griddir"]) #sci: remove gridded
+        # Remove relevant files
+        _clear_sci_ts(glider_paths, mode)
+
+        # Make directories, if necessary
         utils.makedirs_pass(tsdir)
 
         if sci_use_m_depth: 
@@ -329,7 +361,7 @@ def generate_timeseries(
                     tsdir,
                     deploymentyaml,
                     fnamesuffix=f"-{mode}-sci",
-                    maxgap=maxgap_esd,
+                    maxgap=maxgap,
                 )
             drop_vars = None
 
@@ -349,7 +381,7 @@ def generate_timeseries(
                 fnamesuffix=f"-{mode}-sci",
                 time_base=time_base_var,
                 profile_filt_time=None,  # type: ignore
-                maxgap=maxgap_esd,
+                maxgap=maxgap,
             )
 
             # Drop rows in science where pressure is nan, because:
@@ -367,6 +399,7 @@ def generate_timeseries(
             maxgap, 
             sci_use_m_depth=sci_use_m_depth,
             file_info=file_info,
+            start_date=start_date, 
             drop_vars=drop_vars, 
             prof_summ=prof_summ,
             prof_index_attrs=prof_index_attrs,
@@ -376,7 +409,7 @@ def generate_timeseries(
             outname_tssci, 
             deployment, 
             mode='w',
-            encoding={'time': time_encoding},
+            encoding={'time': core.TIME_ENCODING},
         )        
         del tssci
 
@@ -421,20 +454,17 @@ def generate_timeseries(
     else:
         _log.info("Not writing timeseries nc")
 
-    if write_sci and run_checks:
-        _log.info("Checking flbbcd autoexec values, and cdom status")
-        check_flbbcd_autoexec(
-            xr.load_dataset(outname_tsraw)
-            # glider_paths["binarydir"], 
-            # glider_paths["cacdir"], 
-            # deploymentyaml,
-            # search=binary_search,
-        )
+    if run_checks:
+        _log.info("Checking cdom status, and flbbcd autoexec and PAR values")
 
-        tssci = xr.load_dataset(outname_tssci)
-        utils.check_cdom_date(tssci) #cdom_status = 
+        with xr.open_dataset(outname_tsraw) as tsraw:
+            check_flbbcd_autoexec(tsraw)
+
+        with xr.open_dataset(outname_tssci) as tssci:
+            utils.check_cdom_date(tssci)
+            utils.check_par(tssci)
             
-        _log.info("Done checks for flbbcd autoexec values and cdom status")
+        _log.info("Done checks")
 
     # --------------------------------------------
     return {
@@ -444,17 +474,76 @@ def generate_timeseries(
     }
 
 
+def _clear_raw_ts(glider_paths: dict, mode: str):
+    """
+    Remove (purge) relevant files if rewriting the raw timeseries
+    Returns nothing
+    """
+    utils.rmtree(glider_paths["ngdacdir"])
+    utils.rmtree(glider_paths["plotdir"])
+
+    for dir_key in ["rawdir", "ancillarydir"]:
+        dir = Path(glider_paths[dir_key])
+        regex = f"*-{mode}-*"
+        _log.debug("Removing files with regex %s from directory: %s", regex, dir)
+
+        matching_files = [str(f) for f in dir.glob(regex) if f.is_file()]
+        for f in matching_files:
+            utils.remove_file(f)
+
+
+def _clear_eng_ts(glider_paths: dict):
+    """
+    Remove (purge) relevant files if rewriting the engineering timeseries
+    Returns nothing
+    """
+    utils.rmtree(glider_paths["plotdir"])
+    utils.remove_file(glider_paths["tsengpath"])
+
+
+def _clear_sci_ts(glider_paths: dict, mode: str):
+    """
+    Remove (purge) relevant files if rewriting the science timeseries
+    Returns nothing
+    """
+    utils.rmtree(glider_paths["ngdacdir"])
+    utils.rmtree(glider_paths["plotdir"])
+
+    utils.remove_file(glider_paths["tsscipath"])
+
+    for dir_key in ["griddir"]:
+        dir = Path(glider_paths[dir_key])
+        regex = f"*-{mode}-*"
+        _log.debug("Removing files with regex %s from directory: %s", regex, dir)
+
+        matching_files = [str(f) for f in dir.glob(regex) if f.is_file()]
+        for f in matching_files:
+            utils.remove_file(f)
+
+    # Clear imagery timeseries and echoview files, if they exist
+    imgcsv = paths.get_helper_path_imgcsv(
+        glider_paths["deployment_name"], 
+        glider_paths["ancillarydir"]
+    )
+    utils.remove_file(imgcsv)
+    
+    echoview_path = paths.get_helper_path_echoview(glider_paths["ancillarydir"])
+    utils.rmtree(echoview_path)
+
+
 def postproc_attrs(
         ds: xr.Dataset, 
         mode: str, 
         *, 
         file_info: str | None = None,
+        start_date: str |None = None, 
+        processing_level: str | None = None,
     ) -> xr.Dataset:
     """
     Update attributes of xarray Dataset ds, including:
         - running pyglider's utils.fill_metadata
         - determining glider ID. The datetime is extracted from either 
-          'deployment_min_dt' attribute if it exists, 
+          'start_date' attribute if it exists, 
           or the first glider timestamp
         - setting 'title' as equivalent to 'id'
         - setting other ESD-specific attributes (e.g., license, file, history)
@@ -469,6 +558,12 @@ def postproc_attrs(
         Deployment mode, either 'rt' or 'delayed'
     file_info : str | None, optional
         Information about the processing file, by default None.
+    start_date : str | None, optional
+        The start date of the deployment in ISO 8601 format, by default None.
+    processing_level : str | None, optional
+        A string to be written to the 'processing_level' attribute of the 
+        dataset. 
+        If None, then attribute is not written or modified.
 
     Returns
     -------
@@ -477,52 +572,89 @@ def postproc_attrs(
     """
 
     # Rerun pyglider metadata functions, now that drop_bogus has been run,
-    # for the sake of times
-    # metadata and device info have already been added, so not needed here
+    # for the sake of times. 
+    # Metadata and device info have already been added, so not needed here
     ds = pgutils.fill_metadata(ds, {}, {})
+    ds.attrs['Metadata_Conventions'] = (
+        "Unidata Dataset Discovery v1.0, COARDS, CF-1.8"
+    )
+    # ds.attrs['Conventions'] = 'CF-1.8'
+    # ds.attrs['standard_name_vocabulary'] = 'CF Standard Name Table v72'
 
-    # Determine the glider ID using min_dt, and check vs ID from time
-    time_str = ds.time.values[0].astype("datetime64[s]").item().strftime("%Y%m%dT%H%M")
-    if "deployment_min_dt" in ds.attrs:
-        min_dt64 = np.datetime64(ds.deployment_min_dt)
-        min_dt_str = min_dt64.item().strftime("%Y%m%dT%H%M")
-        if min_dt_str != time_str:
-            _log.warning(
-                "The dataset ID generated from the metadata (%s) "
-                + "is different from that generated from the time (%s)."
-                + "Using the ID from the metadata",
-                min_dt_str,
-                time_str,
-            )
+    # Drop some attributes from pyglider we don't want to keep
+    attrs_to_drop = [
+        "deployment_start", 
+        "deployment_end", 
+    ]
+    for attr in attrs_to_drop:
+        ds.attrs.pop(attr, None)
+
+    # ID
+    # Check glider ID with start_date vs ID from time0, as applicable
+    # Use "%Y%m%dT%H%M" because this is desired IOOS format
+    time0_str = ds.time.values[0].astype("datetime64[s]").item().strftime("%Y%m%dT%H%M")
+    if start_date is None:
+        attrs_to_drop.append("start_date")
+        min_dt_str = time0_str
+
     else:
-        _log.info(
-            "There is no deployment_min_dt attribute in the dataset. "
-            + "Using the first time value for the ID."
-        )
-        min_dt_str = time_str
-        
+        ds.attrs["start_date"] = start_date
+        min_dt64 = utils.parse_iso8601(start_date)
+        min_dt_str = min_dt64.strftime("%Y%m%dT%H%M")  # type: ignore
+        if min_dt_str != time0_str:
+            _log.warning(
+                "The time component of the dataset ID "
+                "generated from the metadata (%s) is demostrably "
+                "different from that generated from the time (%s). "
+                "Using the ID from the metadata",
+                min_dt_str,
+                time0_str,
+            )
+
     ds.attrs["id"] = f"{ds.attrs['glider_name']}-{min_dt_str}"
 
     # Other ESD-specific updates
-    # ds.attrs["id"] = utils.get_file_id_esd(ds)
     ds.attrs["title"] = ds.attrs["id"]
-    ds.attrs["license"] = (
-        "This data may be redistributed and used without restriction.  "
-        + "Data provided as is with no expressed or implied assurance "
-        + "of quality assurance or quality control"
-    )
+
+    attrs_z = [
+        "date_created", 
+        "date_issued", 
+        "time_coverage_end", 
+        "time_coverage_start", 
+        "start_date", 
+    ]
+    for attr in attrs_z:
+        _log.debug("Checking attribute %s for Z suffix", attr)
+        if ds.attrs[attr].endswith("Z"):
+            _log.debug("The attribute string ends with Z")
+        else:
+            _log.debug("The attribute string does not end with Z")
+            dt = utils.parse_iso8601(ds.attrs[attr])
+            if dt:
+                ds.attrs[attr] = (dt.isoformat() + "Z")
+            else:
+                _log.error(
+                    "The attribute %s (%s) is not in a valid ISO 8601 format",
+                    attr,
+                    ds.attrs[attr], 
+                )
     
     if file_info is None:
         file_info = "netCDF files created using"
     ds.attrs["history"] = f"{utils.datetime_now_utc()}: {file_info}: " + "; ".join(
         [
-            f"deployment_name={ds.deployment_name}",
+            f"deployment_name={utils.get_deployment_name(ds)}",
             f"mode={mode}",
-            f"dbdreader v{metadata.version('dbdreader')}",
-            f"pyglider v{metadata.version('pyglider')}",
             f"esdglider v{metadata.version('esdglider')}",
+            f"pyglider v{metadata.version('pyglider')}",
+            f"dbdreader v{metadata.version('dbdreader')}",
         ],
     )
+
+    if processing_level is not None:
+        ds.attrs["processing_level"] = processing_level
+
+    ds = utils.sort_attrs(ds)
 
     return ds
 
@@ -533,6 +665,7 @@ def postproc_tsl1(
     maxgap: int, 
     *, 
     file_info: str | None = None,
+    start_date: str | None = None,
     drop_vars: list | None = None,
     prof_summ: pd.DataFrame | None = None,
     prof_index_attrs: dict | None = None,
@@ -541,7 +674,7 @@ def postproc_tsl1(
     Post-processing steps shared by both the L1 timeseries (sci and eng):
         - dropping bogus times, meaning times:
             - before 1970-01-01
-            - before the deployment start (if specified via attr 'deployment_min_dt')
+            - before the deployment start (if specified via attr 'start_date')
             - after the current time
         - dropping bogus values (utils.drop_bogus)
         - dropping data 'rows' where a variable specified in 'drop_vars'
@@ -564,6 +697,8 @@ def postproc_tsl1(
         The maximum allowed gap (in seconds) for interpolation.
     file_info : str | None, optional
         Information about the processing file, by default None.
+    start_date : str | None, optional
+        Passed to postproc_attrs
     drop_vars : list | None, optional
         List of variables for which to drop the whole timestamp 
         if they contain NaN values, by default None
@@ -581,11 +716,11 @@ def postproc_tsl1(
     # DROP BOGUS VALUES
     # Remove times that are nan / <min_dt / >current time, and drop other bogus values
     _log.info("The given timeseries has %s data points", ds.time.shape[0])
-    if "deployment_min_dt" in ds.attrs:
-        min_dt = ds.deployment_min_dt
-    else:
-        min_dt = "1970-01-01"
-    ds = utils.drop_bogus(ds, min_dt=min_dt, max_drop=True)
+    ds = utils.drop_bogus(
+        ds, 
+        min_dt=start_date or "1970-01-01", #1970-01-01 if None
+        max_drop=True
+    )
 
     # Check for and verbosely remove any duplicated timestamps
     ds_index = ds.get_index("time")
@@ -593,8 +728,8 @@ def postproc_tsl1(
         df_dup = ds_index.duplicated()
         _log.warning(
             "There are %d duplicated timestamps in the current dataset. "
-            + "The second of the duplicated timestamps will be dropped. "
-            + "Indexes, of the original dataset: %s",
+            "The second of the duplicated timestamps will be dropped. "
+            "Indexes, of the original dataset: %s",
             df_dup.sum(),
             ", ".join([str(i[0]) for i in np.argwhere(df_dup)]),  # type: ignore
         )
@@ -616,7 +751,7 @@ def postproc_tsl1(
                 if any(ds.depth.values[var_nan] >= 5):
                     _log.warning(
                         "Some nan %s values that will be "
-                        + "dropped have a depth >=5",
+                        "dropped have a depth >=5",
                         var
                     )
                 ds = ds.where(~np.isnan(ds[var]), drop=True)
@@ -638,14 +773,18 @@ def postproc_tsl1(
         _log.debug("Profile info not provided - skipping profiles")
 
     # ATTRIBUTES
-    ds = postproc_attrs(ds, mode, file_info=file_info)
-
-    # Update attribute specific to eng and sci timeseries
-    ds.attrs["processing_level"] = (
+    processing_level_l1 = (
         "Level 1 (L1) processed data timeseries. "
-        + "Values have been interpolated via linear fill, "
-        + f"with a maxgap of {maxgap} seconds. "
-        + "Minimal data screening."
+        "Values have been interpolated via linear fill, "
+        f"with a 'maxgap' of {maxgap} seconds. "
+        "Minimal data screening."
+    )
+    ds = postproc_attrs(
+        ds, 
+        mode, 
+        file_info=file_info, 
+        start_date=start_date, 
+        processing_level=processing_level_l1,
     )
 
     return ds
@@ -657,6 +796,7 @@ def postproc_tsl1_eng(
     maxgap: int, 
     *, 
     file_info: str | None = None,
+    start_date: str | None = None,
     prof_summ: pd.DataFrame | None = None,
     prof_index_attrs: dict | None = None,
 ) -> xr.Dataset:
@@ -676,6 +816,8 @@ def postproc_tsl1_eng(
         The maximum allowed gap (in seconds) for interpolation.
     file_info : str | None, optional
         Information about the processing file, by default None
+    start_date : str | None, optional
+        Passed through to postproc_attrs
     prof_summ : pd.DataFrame | None, optional
         Profile summary DataFrame, by default None
     prof_index_attrs : dict | None, optional
@@ -706,6 +848,7 @@ def postproc_tsl1_eng(
         mode=mode, 
         maxgap=maxgap, 
         file_info=file_info,
+        start_date=start_date, 
         prof_summ=prof_summ,
         prof_index_attrs=prof_index_attrs,
     )
@@ -726,6 +869,7 @@ def postproc_tsl1_sci(
         sci_use_m_depth: bool,
         *,
         file_info: str | None = None,
+        start_date: str | None = None,
         drop_vars: list | None = None,
         prof_summ: pd.DataFrame | None = None,
         prof_index_attrs: dict | None = None,
@@ -735,6 +879,7 @@ def postproc_tsl1_sci(
         - if sci_use_m_depth is True, try to rename m_depth to depth
         - calculate variable 'profile_direction' from variable 'depth'
         - run postproc_tsl1
+        - ensure that temperature and potential temperature have correct units (degrees_C)
 
     Parameters
     ----------
@@ -746,6 +891,8 @@ def postproc_tsl1_sci(
         The maximum allowed gap (in seconds) for interpolation.
     file_info : str | None, optional
         Information about the processing file, by default None.
+    start_date : str | None, optional
+        Passed through to postproc_attrs
     drop_vars : list | None, optional
         List of variables for which to drop the whole timestamp 
         if they contain NaN values, by default None
@@ -779,12 +926,33 @@ def postproc_tsl1_sci(
     ds = prof.get_fill_profiles(ds, "time", "depth")
     ds = ds.drop_vars("profile_index")
 
+    # Temperature/potential temperature units consistency check
+    if 'temperature' in ds.variables and 'potential_temperature' in ds.variables:
+        temp_units = ds['temperature'].attrs['units']
+        if temp_units != "degrees_C":
+            _log.warning(
+                "Temperature units are 'degrees_C'. Is this intentional? "
+                "Current units: %s",
+                temp_units
+            )
+        else:
+            ds['potential_temperature'].attrs['units'] = temp_units
+
+        if temp_units != ds['potential_temperature'].attrs['units']:
+            _log.warning(
+                "Potential temperature units do not match temperature units. "
+                "Current potential temperature units: %s, temperature units: %s",
+                ds['potential_temperature'].attrs['units'],
+                temp_units
+            )
+
     # General updates
     ds = postproc_tsl1(
         ds=ds,
         mode=mode,
         maxgap=maxgap,
         file_info=file_info,
+        start_date=start_date,
         drop_vars=drop_vars,
         prof_summ=prof_summ,
         prof_index_attrs=prof_index_attrs,
@@ -798,6 +966,8 @@ def postproc_tsl1_sci(
 def generate_gridded(
     glider_paths: dict,
     write_gridded: bool = True,
+    bin_sizes: list[int] = BIN_SIZES, 
+    depth_bin_max: float = DEPTH_MAX,
 ) -> dict:
     """
     Generate gridded netCDF files for the slocum glider deployment.
@@ -808,6 +978,10 @@ def generate_gridded(
         A dictionary containing paths relevant to the glider deployment.
     write_gridded : bool, optional
         Whether to write gridded netCDF files, by default True.
+    bin_sizes : list[int], optional
+        List of bin sizes for gridding, by default BIN_SIZES.
+    depth_bin_max : float, optional
+        Maximum depth for gridding, by default DEPTH_MAX.
     
     Returns
     -------
@@ -815,100 +989,50 @@ def generate_gridded(
         A dictionary containing the paths to the gridded netCDF files.
     """
     
-    outname_tssci = glider_paths["tsscipath"]
-    if bin_size != [1, 5]:
+    if BIN_SIZES != [1, 5]:
         _log.warning(
             "The bin_size variable is not the default [1, 5]. "
             "The output paths may be different than expected."
         )
+    
+    keys_to_extract = [f"gr{i}path" for i in BIN_SIZES]
+    keys_to_return = [f"outname_gr{i}m" for i in BIN_SIZES]
+    outname_tssci = glider_paths["tsscipath"]
+    outnames = {}
 
     if write_gridded:
         if not os.path.isfile(outname_tssci):
             _log.error("Could not find %s", outname_tssci)
             raise FileNotFoundError(f"Could not find {outname_tssci}")
         
-        utils.rmtree(glider_paths["griddir"])
         utils.rmtree(glider_paths["plotdir"])
+        for ke in keys_to_extract:
+            utils.remove_file(glider_paths[ke])
 
-        # if use_m_depth:
-        #     _log.info("Gridding science data using glider measured depth (depth_measured)")
-        #     with tempfile.TemporaryDirectory() as temp_dir:
-        #         temp_file = os.path.join(temp_dir, os.path.basename(outname_tssci))
-        #         _log.debug("Creating temporary science dataset with measured depth as depth: %s", temp_file)
-                
-        #         with xr.open_dataset(outname_tssci) as ds_sci:
-        #             ds_sci_tmp = (
-        #                 ds_sci.drop_vars(["depth"])
-        #                 .rename({"depth_measured": "depth"})
-        #             )
-        #             # Add a comment that the bins were created using depth_measured
-        #             tmp_comment = "Glider data was gridded using the glider measured depth (depth_measured)"
-        #             ds_sci_tmp.attrs["comment"] = utils.append_string(
-        #                 ds_sci_tmp.attrs.get("comment", ""), tmp_comment)
-        #             ds_sci_tmp.to_netcdf(temp_file, encoding={'time': time_encoding})
-                
-        #         outnames = _run_pyglider_gridding(temp_file, glider_paths)
-        # else:
         _log.info("Gridding science data using given 'depth' var")
-        outnames = _run_pyglider_gridding(outname_tssci, glider_paths)
+        # outnames = _run_pyglider_gridding(outname_tssci, glider_paths)
+
+        for i in bin_sizes:
+            _log.info("Generating %sm gridded data", i)
+            outname_gr = pgncprocess.make_gridfiles(
+                outname_tssci,
+                glider_paths["griddir"],
+                glider_paths["deploymentyaml"],
+                depth_bins=np.arange(0, depth_bin_max, i),
+                fnamesuffix=f"-{glider_paths['mode']}-{i}m",
+            )
+            outnames = outnames | {f"outname_gr{i}m": outname_gr}
         _log.debug("gridded outnames %s", "; ".join(outnames))
 
     else:
         _log.info("Not writing gridded nc")
-        keys_to_return = [f"outname_gr{i}m" for i in bin_size]
-        keys_to_extract = [f"gr{i}path" for i in bin_size]
-        outnames = {}
         for kr, ke in zip(keys_to_return, keys_to_extract):
             outnames |= {kr: glider_paths[ke]}
         
     return outnames
 
 
-def _run_pyglider_gridding(inname, glider_paths) -> dict:
-    """
-    A consistent way of creating gridded datafiles for ESD. 
-    Note that this function uses the module-level variables: 
-    bin_size, depth_max. 
-
-    Parameters
-    ----------
-    inname : str or Path
-        netcdf file to break into profiles.
-        Passed directly to inname argument of pyglider.ncprocess.make_gridfiles
-    glider_paths : dict
-        A dictionary of file/directory paths for various processing steps.
-        Intended to be the output of get_path_glider()
-        See this function for the expected key/value pairs
-
-    Returns
-    -------
-    dict
-        A dictionary of the generated gridded datasets, 
-        with keys like "outname_gr1m" and "outname_gr5m"
-    """
-
-    outnames = {}
-
-    for i in bin_size:
-        _log.info("Generating %sm gridded data", i)
-        outname_gr = pgncprocess.make_gridfiles(
-            inname,
-            glider_paths["griddir"],
-            glider_paths["deploymentyaml"],
-            depth_bins=np.arange(0, depth_max, i),
-            fnamesuffix=f"-{glider_paths['mode']}-{i}m",
-        )
-        outnames = outnames | {f"outname_gr{i}m": outname_gr}
-    return outnames
-
-
-def check_flbbcd_autoexec(
-    ds
-    # binarydir, 
-    # cacdir, 
-    # deploymentyaml,
-    # search="*.[Dd|Ee][Bb][Dd]",
-):
+def check_flbbcd_autoexec(ds: xr.Dataset):
     """
     Check...
 
@@ -971,6 +1095,13 @@ def check_flbbcd_autoexec(
  
     #         sensor_data = dbd.get(*flbbcd_cal_names, return_nans=False)
     #         cal_values = [np.unique(i[1]) for i in sensor_data]
+            if not all(key in ds for key in flbbcd_cal_names):
+                _log.warning(
+                    "Not all required FLBBCD calibration keys are present "
+                    + "in the dataset. Ending check"
+                )
+                return 
+
             cal_values = [np.unique(ds[i].values) for i in flbbcd_cal_names]
             cal_values = [arr[~np.isnan(arr)] for arr in cal_values]
             if not all(len(item) == 1 for item in cal_values):
@@ -1011,6 +1142,7 @@ def correct_flbbcd_raw_sci(
     chlor_cal: tuple | None = None,
     cdom_cal: tuple | None = None,
     bb_cal: tuple | None = None,
+    maxgap: float = MAXGAP_SECONDS,
 ) -> tuple:
     """
     Calculate and save corrected ecopuck (FLBBCD) output values
@@ -1104,7 +1236,7 @@ def correct_flbbcd_raw_sci(
             
             # Interpolate raw values to sci timestamps, and do screens
             val_interp = np.interp(t, _t, val, left=np.nan, right=np.nan)
-            tg_ind = pgutils.find_gaps(_t, t, maxgap_esd)
+            tg_ind = pgutils.find_gaps(_t, t, maxgap)
             val_interp[tg_ind] = np.nan
             val_interp = pgutils._zero_screen(val_interp)
 
@@ -1122,8 +1254,8 @@ def correct_flbbcd_raw_sci(
     ds_sci_cor = utils.drop_bogus(ds_sci_cor)
 
     _log.info("Writing corrected raw and science timeseries to netcdf")
-    ds_raw_cor.to_netcdf(outname_tsraw, encoding={'time': time_encoding})
-    ds_sci_cor.to_netcdf(outname_tssci, encoding={'time': time_encoding})
+    ds_raw_cor.to_netcdf(outname_tsraw, encoding={'time': core.TIME_ENCODING})
+    ds_sci_cor.to_netcdf(outname_tssci, encoding={'time': core.TIME_ENCODING})
 
     _log.info("Done FLBBCD correction")
     return outname_tsraw, outname_tssci
@@ -1155,12 +1287,12 @@ def correct_cdom_raw_sci(glider_paths: dict):
     _log.info("Starting CDOM correction for raw dataset")
     ds_raw_cor = utils.correct_cdom(ds_raw)
     _log.info("Writing corrected raw timeseries to netcdf")
-    ds_raw_cor.to_netcdf(outname_tsraw, encoding={'time': time_encoding})
+    ds_raw_cor.to_netcdf(outname_tsraw, encoding={'time': core.TIME_ENCODING})
 
     _log.info("Starting CDOM correction for science dataset")
     ds_sci_cor = utils.correct_cdom(ds_sci)
     _log.info("Writing corrected science timeseries to netcdf")
-    ds_sci_cor.to_netcdf(outname_tssci, encoding={'time': time_encoding})
+    ds_sci_cor.to_netcdf(outname_tssci, encoding={'time': core.TIME_ENCODING})
 
     _log.info("Done CDOM correction")
     return outname_tsraw, outname_tssci
@@ -1226,6 +1358,13 @@ def drop_ts_ranges(
         Input ds, with points within specified time ranges dropped.
         Also saves 'dropped' scatter plots to plotdir, if specified.
     """
+    try:
+        from esdglider.plots import scatter_drop_plot
+    except ImportError as exc:
+        raise ImportError(
+            "Plotting dependencies are missing. "
+            "Install them with `pip install 'esdglider[plots]'`."
+        ) from exc
 
     _log.info(
         "There are %d points in the original %s dataset",
@@ -1247,7 +1386,7 @@ def drop_ts_ranges(
 
     # Make plot
     if plotdir is not None:
-        plots.scatter_drop_plot(ds, todrop, dstype, plotdir)
+        scatter_drop_plot(ds, todrop, dstype, plotdir)
 
     # Drop time(s)
     todrop_mask = xr.DataArray(todrop, dims="time", coords={"time": ds.time})
@@ -1285,7 +1424,7 @@ def drop_ts_ranges(
     #     ds.to_netcdf(
     #         outname,
     #         mode='w',
-    #         encoding={'time': time_encoding},
+    #         encoding={'time': core.time_encoding},
     #     )
 
     return ds
@@ -1362,7 +1501,7 @@ def complete_profile_correction(
     # Save raw dataset
     tsraw.to_netcdf(
         glider_paths["tsrawpath"], 
-        encoding={'time': time_encoding}
+        encoding={'time': core.TIME_ENCODING}
     )
     _log.info("Wrote raw timeseries to %s", glider_paths["tsrawpath"])
 
@@ -1371,7 +1510,7 @@ def complete_profile_correction(
         tseng = prof.join_profiles(tseng, prof_summ, prof_index_attrs)
         tseng.to_netcdf(
             glider_paths["tsengpath"], 
-            encoding={'time': time_encoding}
+            encoding={'time': core.TIME_ENCODING}
         )
         _log.info("Wrote eng timeseries with new profiles to %s", glider_paths["tsengpath"])
 
@@ -1379,6 +1518,509 @@ def complete_profile_correction(
         tssci = prof.join_profiles(tssci, prof_summ, prof_index_attrs)
         tssci.to_netcdf(
             glider_paths["tsscipath"], 
-            encoding={'time': time_encoding}
+            encoding={'time': core.TIME_ENCODING}
         )
         _log.info("Wrote science timeseries with new profiles to %s", glider_paths["tsscipath"])
+
+
+def update_ngdac_profile_attributes(
+    ds: xr.Dataset,
+    deployment: dict,
+    trajectory: str,
+) -> xr.Dataset:
+    """
+    Apply ESD-specific metadata updates to a pyglider NGDAC profile.
+
+    Updates the trajectory, platform, and instrument metadata and removes
+    instrument metadata stored as global attributes. Returns the updated
+    xarray Dataset without modifying the source NetCDF file in place.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        Profile dataset created by pyglider.
+    deployment : dict
+        Deployment configuration loaded from the deployment YAML.
+    trajectory : str
+        Deployment trajectory ID from the science timeseries NetCDF.
+
+    Returns
+    -------
+    xarray.Dataset
+        Updated profile dataset containing ESD-specific metadata.
+    """
+
+    # LOAD DEPLOYMENT METADATA
+    meta = deployment["metadata"]
+    instrument_meta = deployment["glider_devices"]
+
+    # DROP GEOSPATIAL_ AND TIME_COVERAGE_ ATTRIBUTES
+    for attr_name in list(ds.attrs):
+        if attr_name.startswith("geospatial_"):
+            del ds.attrs[attr_name]
+        if attr_name.startswith("time_coverage_"):
+            del ds.attrs[attr_name]
+
+    # TRAJECTORY
+    # ESD USES THE DEPLOYMENT ID FROM THE SCIENCE TIMESERIES
+    ds["trajectory"] = trajectory.encode()
+    ds["trajectory"].attrs.update(
+        {
+            "cf_role": "trajectory_id",
+            "comment": (
+                "A trajectory is a single deployment of a glider "
+                "and may span multiple data files."
+            ),
+            "long_name": "Trajectory/Deployment Name",
+        }
+    )
+
+    # Instruct xarray to write as 1D char array using 'traj_strlen'
+    ds["trajectory"].encoding["dtype"] = "S1"
+    ds["trajectory"].encoding["char_dim_name"] = "traj_strlen"
+
+    # PLATFORM
+    ds["platform"].attrs["id"] = meta["glider_name"]
+
+    # LIST ALL INSTRUMENTS DEFINED IN glider_devices
+    instrument_str = ", ".join(
+        instrument_meta.keys()
+    )
+
+    ds["platform"].attrs["instrument"] = instrument_str
+    ds["platform"].attrs["long_name"] = (
+        f"{meta['glider_model']} "
+        f"{meta['glider_name']}"
+    )
+   
+
+    # REMOVE INSTRUMENT GLOBAL ATTRIBUTES
+    # Instrument metadata are stored on instrument variables instead.
+    for attr_name in list(ds.attrs):
+        if attr_name.startswith("instrument_"):
+            del ds.attrs[attr_name]
+
+    # INSTRUMENTS
+    for name, attrs in instrument_meta.items():
+
+        # pyglider ALREADY CREATES instrument_ctd
+        # CREATE ADDITIONAL ESD INSTRUMENT VARIABLES
+        if name not in ds.variables:
+            ds[name] = xr.DataArray(
+                np.int32(1)
+            )
+
+        # APPLY INSTRUMENT METADATA FROM glider_devices
+        for attr_name, attr_value in attrs.items():
+
+            # _FillValue IS HANDLED THROUGH NETCDF ENCODING
+            if attr_name == "_FillValue":
+                continue
+
+            ds[name].attrs[attr_name] = attr_value
+
+    return ds
+
+
+def create_ngdac_profiles(
+    inname: str | Path,
+    outdir: str | Path,
+    deploymentyaml: str | Path,
+    force: bool = False,
+):
+    """
+    Create NGDAC profile NetCDF files from a science timeseries NetCDF.
+
+    Individual profiles are created using pyglider's
+    ``extract_timeseries_profiles`` function in a temporary directory.
+    Each profile is updated with ESD-specific NGDAC metadata and written
+    as a new NetCDF file using the glider name and profile timestamp.
+    The input science NetCDF is expected to have already undergone QARTOD
+    quality control.
+
+    Parameters
+    ----------
+    inname : str or Path
+        Science timeseries NetCDF file to break into profiles.
+    outdir : str or Path
+        Directory where final profile NetCDF files are written.
+    deploymentyaml : str or Path
+        Deployment YAML file used to create the timeseries NetCDF.
+    force : bool, default False
+        Force overwriting existing profile NetCDF files.
+
+    Returns
+    -------
+    None
+    """
+
+    # READ DEPLOYMENT CONFIGURATION
+    with open(deploymentyaml) as fin:
+        deployment = yaml.safe_load(fin)
+
+    # GET GLIDER NAME FOR PROFILE FILENAMES
+    glider_name = deployment["metadata"]["glider_name"]
+
+    # GET DEPLOYMENT TRAJECTORY ID FROM SCIENCE NETCDF
+    with xr.open_dataset(inname) as ds:
+        trajectory = ds.attrs["id"]
+
+    # CREATE OUTPUT DIRECTORY
+    outdir = Path(outdir)
+    outdir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    # CREATE A TEMPORARY DIRECTORY FOR pyglider OUTPUT
+    with tempfile.TemporaryDirectory() as temp_dir:
+
+        # CREATE INDIVIDUAL PROFILE NETCDF FILES USING pyglider
+        pgncprocess.extract_timeseries_profiles(
+            str(inname),
+            temp_dir,
+            [str(deploymentyaml)],
+            force=True,
+        )
+
+        # FIND THE PROFILE FILES CREATED BY pyglider
+        profile_files = sorted(
+            Path(temp_dir).glob("*.nc")
+        )
+
+        # PROCESS EACH PROFILE
+        _log.info("Processing %d profile files generated by pyglider", len(profile_files))
+        for profile_file in profile_files:
+            _log.debug("Processing profile file: %s", profile_file)
+            # GET PROFILE TIMESTAMP FROM pyglider FILENAME
+            profile_timestamp = profile_file.stem.split("-", 1)[1]
+
+            # CREATE FINAL ESD FILENAME
+            outname = outdir / f"{glider_name}-{profile_timestamp}.nc"
+            _log.debug("ESD filename: %s", outname)
+
+            # CHECK WHETHER FINAL FILE ALREADY EXISTS
+            if outname.exists() and not force:
+                _log.warning(
+                    "%s already exists. Use force=True to overwrite.",
+                    outname,
+                )
+                continue
+            
+            # APPLY ESD-SPECIFIC METADATA
+            with xr.open_dataset(
+                profile_file,
+                decode_times=False,
+            ) as ds:
+                ds_new = update_ngdac_profile_attributes(
+                    ds,
+                    deployment,
+                    trajectory,
+                )
+
+                ds_new.to_netcdf(
+                    outname,
+                    mode="w",
+                )
+
+
+def sync_to_ngdac(
+    local_dir: str | Path,
+    # remote_dir: str | Path,
+    *,
+    host: str = defaults.NGDAC_HOST, 
+    username: str = defaults.NGDAC_USER,
+    secret_id: str = defaults.SECRET_ID_NGDAC,
+    project_id: str = defaults.GCP_PROJECT_ID,
+    exclude_patterns: list[str] | str | None = None,
+    log_file: str | Path | None = None,
+    dry_run: bool = False,
+) -> None:
+    """
+    Mirror local glider files to the IOOS NGDAC FTPS server (gliders.ioos.us).
+
+    Retrieves credentials from GCP Secret Manager, ensures 'deployment.json'
+    is preserved remotely, and delegates transfer to `sync_directory_to_ftp`.
+
+    Parameters
+    ----------
+    local_dir : str | Path
+        The local directory path to synchronize.
+    # remote_dir : str | Path
+    #     The target directory path on the remote FTP server.
+    host : str, optional
+        The IOOS NGDAC FTP host. Defaults to `defaults.NGDAC_HOST`.
+    username : str, optional
+        The IOOS NGDAC FTP username. 
+        Defaults to `defaults.NGDAC_USER`.
+    secret_id : str, optional
+        The secret ID in Secret Manager containing the FTP password. 
+        Defaults to `defaults.SECRET_ID_NGDAC`.
+    project_id : str, optional
+        The GCP project ID containing the Secret Manager secret. 
+        Defaults to `defaults.GCP_PROJECT_ID`.
+    exclude_patterns : list[str] | str | None, optional
+        Additional glob patterns to preserve on the remote server
+        (default is None). 'deployment.json' is always preserved.
+    log_file : str | Path | None, optional
+        Local file path where LFTP will log operations.
+        If None (default), logging will be directed to the module logger.
+    dry_run : bool, optional
+        Whether to simulate the mirror without transferring or deleting files
+        (default is False).
+    """
+    try:
+        from esdglider.gcp import access_secret_version
+    except ImportError as exc:
+        raise ImportError(
+            "Google Cloud dependencies are required to run this function. "
+            "Install them with `pip install 'esdglider[gcp]'`."
+        ) from exc
+
+    _log.info(
+        "Preparing sync to IOOS NGDAC (%s) for user %s", 
+        host, 
+        username
+    )
+
+    # Get the file ID, which is also the remote directory path
+    nc0 = next(Path(local_dir).glob("*.nc"), None)    
+    if nc0 is None:
+        raise FileNotFoundError(f"No NetCDF files found in {local_dir}")
+    with xr.open_dataset(nc0) as ds:
+        remote_dir = ds.attrs["id"]
+    _log.debug("remote_dir: %s", remote_dir)
+
+    combined_excludes = {"deployment.json"}
+    if exclude_patterns:
+        if isinstance(exclude_patterns, str):
+            combined_excludes.add(exclude_patterns)
+        else:
+            combined_excludes.update(exclude_patterns)
+
+    ftp_password = access_secret_version(secret_id, project_id)
+
+    sync_directory_to_ftp(
+        local_dir=local_dir,
+        remote_dir=remote_dir,
+        host=host,
+        username=username,
+        password=ftp_password,
+        exclude_patterns=sorted(combined_excludes),
+        log_file=log_file,
+        dry_run=dry_run,
+        ssl_force=True,
+        ssl_protect_data=True,
+        timeout=30,
+        max_retries=3,
+    )
+
+
+def sync_directory_to_ftp(
+    local_dir: str | Path,
+    remote_dir: str | Path,
+    host: str,
+    username: str,
+    password: str,
+    *,
+    exclude_patterns: list[str] | str | None = None,
+    log_file: str | Path | None = None,
+    dry_run: bool = False,
+    ssl_force: bool = True,
+    ssl_protect_data: bool = True,
+    parallel: int = 1,
+    timeout: int = 30,
+    max_retries: int = 3,
+) -> None:
+    """
+    Mirror a local directory to a remote FTPS server using LFTP.
+
+    Uploads new and modified files, removes remote files missing locally,
+    preserves excluded patterns, and passes passwords securely through the
+    LFTP_PASSWORD environment variable.
+
+    Parameters
+    ----------
+    local_dir : str | Path
+        The local directory path to synchronize.
+    remote_dir : str | Path
+        The target directory path on the remote FTP server.
+    host : str
+        The FTP server hostname or IP address.
+    username : str
+        The FTP account username.
+    password : str
+        The FTP account password.
+    exclude_patterns : list[str] | str | None, optional
+        Glob patterns to ignore and protect from remote deletion (default is None).
+    log_file : str | Path | None, optional
+        Local file path where LFTP will log operations (default is None).
+    dry_run : bool, optional
+        Whether to simulate the mirror without transferring/deleting files
+        (default is False).
+    ssl_force : bool, optional
+        Whether to enforce FTP over TLS (default is True).
+    ssl_protect_data : bool, optional
+        Whether to encrypt the data channel (default is True).
+    parallel : int, optional
+        Number of parallel file transfers (default is 1).
+    timeout : int, optional
+        Connection and network timeout in seconds (default is 30).
+    max_retries : int, optional
+        Maximum number of connection retry attempts (default is 3).
+
+    Raises
+    ------
+    FileNotFoundError
+        If LFTP is not installed or the local directory does not exist.
+    ValueError
+        If the LFTP command exits with a non-zero exit code.
+    """
+    if not shutil.which("lftp"):
+        _log.error("The 'lftp' binary was not found in PATH.")
+        raise FileNotFoundError("The 'lftp' binary is not installed or not in PATH.")
+
+    local_path = Path(local_dir).expanduser().resolve()
+    if not local_path.is_dir():
+        _log.error("Local directory does not exist: %s", local_path)
+        raise FileNotFoundError(f"Local directory does not exist: {local_path}")
+
+    remote_path = Path(remote_dir).as_posix()
+
+    if exclude_patterns is None:
+        patterns: list[str] = []
+    elif isinstance(exclude_patterns, str):
+        patterns = [exclude_patterns]
+    else:
+        patterns = list(exclude_patterns)
+
+    mirror_opts = [
+        "--reverse",
+        "--delete",
+        # "--only-newer",
+        "--ignore-time",
+        "--verbose",
+    ]
+
+    if dry_run:
+        _log.info("Running LFTP mirror in dry-run mode")
+        mirror_opts.append("--dry-run")
+    if parallel > 1:
+        mirror_opts.append(f"--parallel={parallel}")
+    for pat in patterns:
+        mirror_opts.append(f'--exclude-glob "{pat}"')
+
+    if log_file:
+        resolved_log = Path(log_file).expanduser().resolve()
+        resolved_log.parent.mkdir(parents=True, exist_ok=True)
+        mirror_opts.append(f'--log="{resolved_log.as_posix()}"')
+
+    mirror_flags = " ".join(mirror_opts)
+    ssl_force_str = "true" if ssl_force else "false"
+    ssl_data_str = "true" if ssl_protect_data else "false"
+    _log.debug("mirror flags:\n%s", mirror_flags)
+
+    lftp_script = f"""
+    set cmd:fail-exit true
+    set net:max-retries {max_retries}
+    set net:timeout {timeout}
+    set ftp:ssl-force {ssl_force_str}
+    set ftp:ssl-protect-data {ssl_data_str}
+
+    open -u "{username}" --env-password "{host}"
+
+    mirror {mirror_flags} "{local_path.as_posix()}" "{remote_path}"
+
+    quit
+    """
+
+    env = dict(os.environ, LFTP_PASSWORD=password)
+
+    _log.info(
+        "Starting LFTP mirror from %s to %s:%s (dry_run=%s)",
+        local_path,
+        host,
+        remote_path,
+        dry_run,
+    )
+    _log.debug("LFTP script:\n%s", lftp_script)
+
+    retcode = subprocess.run(
+        ["lftp"],
+        input=lftp_script,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    if retcode.returncode != 0:
+        _log.error("Error syncing via LFTP to %s: %s", host, retcode.stderr)
+        raise ValueError(f"Unsuccessful LFTP sync with {host}: {retcode.stderr.strip()}")
+
+    _log.info("Successfully completed LFTP mirror to %s.", host)
+    if retcode.stdout:
+        for line in retcode.stdout.strip().splitlines():
+            _log.info("LFTP: %s", line)
+
+
+def rsync_from_sfmc(
+    local_dir: str | Path,
+    remote_dir: str | Path,
+    password: str,
+) -> None:
+    """
+    Fetch files from the SFMC server via rsync using the account swoodman.
+
+    Rsync is run with the specified local and remote directories, 
+    using the provided password for authentication, 
+    and with the flags `-aP --delete`.
+
+    Parameters
+    ----------
+    local_dir : str | Path
+        Local directory to store the fetched files.
+    remote_dir : str | Path
+        Remote directory on the SFMC server to fetch files from.
+    password : str
+        Password for the SFMC dockserver user.
+
+    Raises
+    ------
+    ValueError
+        If the rsync process exits with a non-zero status code.
+    """
+    target_path = Path(local_dir).expanduser().resolve()
+    remote_dir = Path(remote_dir).as_posix()
+
+    _log.info("Starting rsync with SFMC dockserver")
+
+    sfmc_server_path = f"swoodman@sfmc.webbresearch.com:{remote_dir}/"
+    ssh_cmd = "sshpass -e ssh -o StrictHostKeyChecking=accept-new"
+
+    rsync_args = [
+        "rsync",
+        "-aP",
+        "--delete",
+        "-e", ssh_cmd,
+        sfmc_server_path,
+        f"{target_path.as_posix()}/",
+    ]
+    _log.debug("rsync_args: %s", rsync_args)
+
+    env = dict(os.environ, SSHPASS=password)
+
+    _log.info("Starting rsync from SFMC server...")
+    retcode = subprocess.run(
+        rsync_args,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    if retcode.returncode != 0:
+        _log.error("Error rsyncing with SFMC dockserver: %s", retcode.stderr)
+        raise ValueError(f"Unsuccessful rsync with SFMC dockserver: {retcode.stderr.strip()}")
+
+    _log.info("Successfully completed rsync from SFMC.")

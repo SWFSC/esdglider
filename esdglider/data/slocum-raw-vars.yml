@@ -56,6 +56,10 @@ netcdf_variables:
     long_name: m_pitch
     standard_name: platform_pitch_angle
     units: rad
+  m_pressure:
+    long_name: m_pressure
+    source: m_pressure
+    units: bar
   m_roll:
     source: m_roll
     long_name: m_roll
@@ -115,6 +119,10 @@ netcdf_variables:
     long_name: m_gps_lon
     source: m_gps_lon
     units: degrees_east
+  m_gps_on:
+    long_name: m_gps_on
+    source: m_gps_on
+    units: bool
   m_vacuum:
     long_name: m_vacuum
     source: m_vacuum
@@ -407,6 +415,15 @@ netcdf_variables:
     standard_name: downwelling_photosynthetic_photon_spherical_irradiance_in_sea_water
     units: uE m-2 s-1
     observation_type: "measured"
+  sci_bsipar_sensor_volts:
+    source: sci_bsipar_sensor_volts
+    long_name: sci_bsipar_sensor_volts
+    units: volts
+  sci_bsipar_supply_volts:
+    source: sci_bsipar_supply_volts
+    long_name: sci_bsipar_supply_volts
+    units: volts
+
 
   # Solocam
   sci_solocam_free_disk_space:

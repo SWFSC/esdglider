@@ -1,49 +1,62 @@
-import concurrent.futures
-import functools
 import logging
 import os
 import typing
-
-import cartopy.crs as ccrs
-import cartopy.feature as cfeature
-import cmocean.cm as cmo
-import matplotlib
-import matplotlib.dates as mdates
-import matplotlib.lines as mlines
-import matplotlib.figure
-import matplotlib.pyplot as plt
-import numpy as np
-import xarray as xr
-import pandas as pd
-from cartopy.mpl.geoaxes import GeoAxes
-from matplotlib.gridspec import GridSpec
-from matplotlib.patches import Patch
 from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import xarray as xr
 from numpy.typing import NDArray
 
 from esdglider import utils
 
+try:
+    from PIL import Image
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+
+try:
+    import cartopy.crs as ccrs
+    import cartopy.feature as cfeature
+    import cmocean.cm as cmo
+    import matplotlib
+    import matplotlib.dates as mdates
+    import matplotlib.figure
+    import matplotlib.lines as mlines
+    import matplotlib.pyplot as plt
+    from cartopy.mpl.geoaxes import GeoAxes
+    from matplotlib.gridspec import GridSpec
+    from matplotlib.patches import Patch
+except ImportError as exc:
+    raise ImportError(
+        "Plotting dependencies are missing. "
+        "Install them with `pip install 'esdglider[plots]'`."
+    ) from exc
+
 _log = logging.getLogger(__name__)
 
-"""Constants used throughout plotting functions
-"""
-label_size = 11
-title_size = 13
+"""Constants used throughout plotting functions."""
+LABEL_SIZE = 11
+TITLE_SIZE = 13
+XAXIS_FORMAT = "%d %b %H:%M" #"%m/%d %H:%M"
 
 # Folder names
-scatter_path = "pointMaps"
-tvt_path = "thisVsThat-eng"
-spatialsection_path = "spatialSections-sci"
-spatialgrid_path = "spatialGrids-sci"
-timesection_path = "timeSections-sci"
-timesection_gt_path = "timeSections-sci-gt"
-timeseries_eng_path = "timeSeries-eng"
-timeseries_sci_path = "timeSeries-sci"
-qc_path = "QC-sci"
-ts_path = "TS-sci"
-surfacemap_sci_path = "maps-sci"
+SCATTER_PATH = "pointMaps"
+TVT_PATH = "thisVsThat-eng"
+SPATIALSECTION_PATH = "spatialSections-sci"
+SPATIALGRID_PATH = "spatialGrids-sci"
+TIMESECTION_PATH = "timeSections-sci"
+TIMESECTION_GT_PATH = "timeSections-sci-gt"
+TIMESERIES_ENG_PATH = "timeSeries-eng"
+TIMESERIES_SCI_PATH = "timeSeries-sci"
+QC_PATH = "QC-sci"
+TS_PATH = "TS-sci"
+SURFACEMAP_SCI_PATH = "maps-sci"
+MEANPROFILE_PATH = "meanProfiles-sci"
 
-"""Helper functions and dictionaries for plot formats/display
+"""
+Helper functions and dictionaries for plot formats/display
 
 Parameters
 ----------
@@ -55,49 +68,51 @@ var: str
 
 
 # def return_var(x):
-#     """Simply return a variable"""
-#     return x
+#      """Simply return a variable"""
+#      return x
 
 
-def adj_var(ds, var):
+def _adj_var(ds, var):
     """Get the adjusted var values for the plot. Eg, take the log"""
-    if var not in adjustments.keys():
+    if var not in ADJUSTMENTS:
         return ds[var]
-    if adjustments[var] == np.log10:
-        return adjustments[var](ds[var])
+    if ADJUSTMENTS[var] == np.log10:
+        return ADJUSTMENTS[var](ds[var])
     else:
         _log.warning("Unknown adjustments option")
         return ds[var]
 
 
-def adj_var_label(ds, var):
+def _adj_var_label(ds, var):
     """Get the formatted label for the plot"""
     u = ds[var].attrs["units"]
     # if var not in list(units.keys()):
-    #     u2 = "missing"
+    #      u2 = "missing"
     # else:
-    #     u2 = units[var]
+    #      u2 = units[var]
     # print(f"var: {var}; ds: {u}; dict: {u2}")
 
     # if var in adjustments_labels.keys():
-    #     return f"{adjustments_labels[var]}({var} [{u}])"
+    #      return f"{adjustments_labels[var]}({var} [{u}])"
     # else:
-    #     return f"{var} [{u}]"
+    #      return f"{var} [{u}]"
 
-    if var not in adjustments.keys():
+    if var not in ADJUSTMENTS:
         return f"{var} [{u}]"
-    elif adjustments[var] == np.log10:
+    elif ADJUSTMENTS[var] == np.log10:
         return "$log_{10}$" + f"({var} [{u}])"
     # elif adjustments[var] == return_var:
-    #     return f"{var} [{u}]"
+    #      return f"{var} [{u}]"
     else:
         raise ValueError(f"var {var}: not an expected adjustments value")
 
 
-"""Dictionary of adjustments to make to variables to plot.
-Functionally, this is variables that should be plotted with log10
 """
-adjustments = {
+Dictionary of adjustments to make to variables to plot.
+Functionally, this is variables that should be plotted with log10
+
+"""
+ADJUSTMENTS = {
     # "chlorophyll": np.log10,
     # "cdom": np.log10,
     # "backscatter_700": np.log10,
@@ -110,39 +125,9 @@ adjustments = {
 # """ Dictionary of label adjustments; corresponds to adjustments dict
 # """
 # adjustments_labels = {
-#     "chlorophyll": "$log_{10}$",
-#     "cdom": "$log_{10}$",
-#     "backscatter_700": "$log_{10}$",
-# }
-
-# """ Dictionary of variable units
-# SMW note: This should likely be changed to use units from variable attributes
-# """
-# units = {
-#     "latitude": "deg",
-#     "longitude": "deg",
-#     "depth": "m",
-#     "heading": "deg",
-#     "pitch": "rad",
-#     "roll": "rad",
-#     "waypoint_latitude": "deg",
-#     "waypoint_longitude": "deg",
-#     "conductivity": "S$\\bullet m^{-1}$",
-#     "temperature": "°C",
-#     "pressure": "dbar",
-#     "chlorophyll": "µg•$L^{-l}$",
-#     "cdom": "ppb",
-#     "backscatter_700": "$m^{-1}$",
-#     "oxygen_concentration": "µmol•$L^{-1}$",
-#     "depth_ctd": "m",
-#     "distance_over_ground": "km",
-#     "salinity": "PSU",
-#     "potential_density": "kg $\\bullet m^{-3}$",
-#     "density": "kg $\\bullet m^{-3}$",
-#     "potential_temperature": "°C",
-#     "profile_index": "1",
-#     "profile_direction": "1",
-#     "total_num_inflections": "1",
+#      "chlorophyll": "$log_{10}$",
+#      "cdom": "$log_{10}$",
+#      "backscatter_700": "$log_{10}$",
 # }
 
 """
@@ -156,7 +141,23 @@ described in https://tos.org/oceanography/assets/docs/29-3_thyng.pdf,
 or that most closely matched variables colors in the R package oce
 (eg, https://dankelley.github.io/oce/reference/oceColorsOxygen.html)
 """
-sci_vars = {
+SCI_VARS = [
+    "temperature",
+    "potential_temperature",
+    "conductivity",
+    "salinity",
+    "density",
+    "potential_density",
+    "oxygen_concentration",
+    "oxygen_saturation",
+    "chlorophyll",
+    "cdom",
+    "backscatter_700",
+    "par",
+    "profile_index",
+]
+
+SCI_COLORS = {
     "temperature": cmo.thermal,  # type: ignore
     "potential_temperature": cmo.thermal,  # type: ignore
     "conductivity": cmo.tempo,  # type: ignore
@@ -170,13 +171,14 @@ sci_vars = {
     "backscatter_700": cmo.delta,  # colormaps["terrain"], # type: ignore
     "par": cmo.turbid,  # type: ignore
     "profile_index": cmo.gray,  # type: ignore
+    "depth": cmo.deep,  # type: ignore
 }
 
 """
 List of engineering variables to plot
 Plotting functions loop through this list to plot engineering vars
 """
-eng_vars = [
+ENG_VARS = [
     "heading",
     "pitch",
     "roll",
@@ -229,7 +231,7 @@ def esd_all_plots(
     base_path: str | None = None,
     crs: str | None = None,
     bar_file: str | None = None,
-    max_workers: int | None = 1,
+    combine_pdf: bool = True,
 ):
     """
     Wrapper to run all of the ESD plotting loop functions
@@ -255,11 +257,10 @@ def esd_all_plots(
     bar_file : str or None (default None)
         Path to the ETOPO nc file to use for contour lines.
         If None (default), then contour lines will not be drawn
-    max_workers : int | None
-        Number of workers with which to make the plots.
-        If 1, a normal for loop is used.
-        If None, all cores are used, as determined by os.cpu_count()
-        Else, max_workers is the number of cores used
+    combine_pdf : bool (default True)
+        If True, searches all subdirectories in base_path for generated PNGs 
+        and combines them into a single multi-page PDF.
+        Ignored if base_path is None
 
     Returns
     -------
@@ -276,6 +277,8 @@ def esd_all_plots(
     # ds_sci_qc = xr.load_dataset(ds_paths["outname_tssciqc"])
     ds_gr5m = xr.load_dataset(ds_paths["outname_gr5m"])
 
+    deployment_name = utils.get_deployment_name(ds_sci)
+
     # Delete old plots
     if base_path is not None:
         utils.rmtree(os.path.join(base_path))
@@ -286,30 +289,35 @@ def esd_all_plots(
     ll_good = ~(np.isnan(ds_raw.longitude) | np.isnan(ds_raw.latitude))
     ds_raw = ds_raw.where(ll_good, drop=True)
     scatter_plot(ds_raw, "raw", base_path)
+    scatter_plot(
+        ds_raw, 
+        "raw_gps", 
+        base_path,          
+        lon_var="m_gps_lon",
+        lat_var="m_gps_lat",
+    )
 
     # Sci/eng loops
-    sci_gridded_loop(ds_gr5m, base_path, max_workers=max_workers)
+    sci_gridded_loop(ds_gr5m, base_path)
     sci_timeseries_loop(
         ds_sci,
         depth_var=sci_depth_var,
         base_path=base_path,
-        max_workers=max_workers,
     )
-    eng_timeseries_loop(ds_eng, base_path, max_workers=max_workers)
-    eng_tvt_loop(ds_raw, base_path, max_workers=max_workers)
-    # sci_ts_loop(ds_sci, base_path, max_workers=max_workers)
+    eng_timeseries_loop(ds_eng, base_path)
+    eng_tvt_loop(ds_raw, base_path)
 
     # QC PLOTS
     if base_path is not None:
-        plot_qc_path = os.path.join(base_path, qc_path)
+        plot_qc_path = os.path.join(base_path, QC_PATH)
         _ = plot_qc_summary(
             ds_sci,
             plot_file=os.path.join(
                 plot_qc_path, 
-                f"{ds_sci.attrs['deployment_name']}_qc_summary.png"
+                f"{deployment_name}_qc_summary.png"
             ),
         )
-        plot_qc_timeseries(ds_sci,output_dir=plot_qc_path)
+        plot_qc_timeseries(ds_sci, output_dir=plot_qc_path)
 
     # Surface map logic
     if bar_file is not None:
@@ -328,34 +336,45 @@ def esd_all_plots(
             crs=crs,
             base_path=base_path,
             bar=bar,
-            max_workers=max_workers,
         )
     else:
         _log.info("crs is None - skipping surface maps")
 
+    # Combine into single PDF if requested
+    if base_path is not None and combine_pdf:
+        _log.info("Combining output plots into a single PDF")
+        png_files = sorted(Path(base_path).rglob("*.png"))
+        pdf_path = Path(base_path) / f"{deployment_name}-all-plots.pdf"
 
-def sci_gridded_loop_helper(
-    var,
-    ds: xr.Dataset,
-    base_path: str | None = None,
-    show: bool = False,
-):
-    """
-    See sci_gridded_loop for variables
-    In short, a small wrapper function that can be passed to
-    concurrent.futures.ProcessPoolExecutor
-    """
-    _log.debug(f"var {var}")
-    sci_timesection_plot(var, ds, base_path=base_path, show=show)
-    sci_spatialsection_plot(var, ds, base_path=base_path, show=show)
-    sci_spatialgrid_plot(var, ds, base_path=base_path, show=show)
+        combine_images_to_pdf(png_files, pdf_path)
+
+    
+    # Combine into single 'data review' PDF
+    if base_path is not None and combine_pdf:
+        _log.info("Combining output plots into a single data review PDF")
+        target_folders = [
+            SURFACEMAP_SCI_PATH, 
+            TIMESERIES_SCI_PATH, 
+            TIMESECTION_GT_PATH, 
+            QC_PATH, 
+            TS_PATH, 
+            MEANPROFILE_PATH, 
+        ]
+
+        png_files = sorted(
+            f for folder in target_folders 
+            for f in (Path(base_path) / folder).rglob("*.png")
+        )
+        # png_files = sorted(Path(base_path).rglob("*.png"))
+        pdf_path = Path(base_path) / f"{deployment_name}-data-review.pdf"
+
+        combine_images_to_pdf(png_files, pdf_path)
 
 
 def sci_gridded_loop(
     ds: xr.Dataset,
     base_path: str | None = None,
     show: bool = False,
-    max_workers: int | None = 1,
 ):
     """
     A loop/wrapper function to use a gridded science dataset to make plots
@@ -374,11 +393,6 @@ def sci_gridded_loop(
         Intended to be the 'plotdir' output of glider.get_path_glider
     show : bool
         Boolean indicating if the plots should be shown before being closed
-    max_workers : int | None
-        Number of workers with which to make the plots.
-        If 1, a normal for loop is used.
-        If None, all cores are used, as determined by os.cpu_count()
-        Else, max_workers is the number of cores used
 
     Returns
     -------
@@ -388,32 +402,17 @@ def sci_gridded_loop(
     _log.info("LOOP: making gridded science plots")
     # If doing the loop, remove past plots
     if base_path is not None:
-        utils.rmtree(os.path.join(base_path, timesection_path))
-        utils.rmtree(os.path.join(base_path, spatialsection_path))
-        utils.rmtree(os.path.join(base_path, spatialgrid_path))
+        utils.rmtree(os.path.join(base_path, TIMESECTION_PATH))
+        utils.rmtree(os.path.join(base_path, SPATIALSECTION_PATH))
+        utils.rmtree(os.path.join(base_path, SPATIALGRID_PATH))
 
-    vars_toloop = sci_vars
-    if max_workers == 1:
-        _log.info("Plotting with one worker, not in parallel")
-        for var in vars_toloop:
-            _log.debug(f"var {var}")
-            sci_timesection_plot(var, ds, base_path=base_path, show=show)
-            sci_spatialsection_plot(var, ds, base_path=base_path, show=show)
-            sci_spatialgrid_plot(var, ds, base_path=base_path, show=show)
-    else:
-        if max_workers is None:
-            max_workers = max(1, os.cpu_count())  # type: ignore
-        _log.info("Starting parallel plotting with %s workers", max_workers)
-        task_function = functools.partial(
-            sci_gridded_loop_helper,
-            ds=ds,
-            base_path=base_path,
-            show=show,
-        )
-        with concurrent.futures.ProcessPoolExecutor(
-            max_workers=max_workers,
-        ) as executor:
-            executor.map(task_function, vars_toloop)
+    vars_toloop = SCI_VARS
+    for var in vars_toloop:
+        _log.debug(f"var {var}")
+        sci_timesection_plot(var, ds, base_path=base_path, show=show)
+        sci_spatialsection_plot(var, ds, base_path=base_path, show=show)
+        sci_spatialgrid_plot(var, ds, base_path=base_path, show=show)
+        sci_mean_profile_plot(var, ds, base_path=base_path, show=show)
 
     _log.info("Completed gridded science plots")
 
@@ -422,7 +421,6 @@ def eng_tvt_loop(
     ds: xr.Dataset,
     base_path: str | None = None,
     show: bool = False,
-    max_workers: int | None = 1,
 ):
     """
     A loop/wrapper function to:
@@ -440,11 +438,6 @@ def eng_tvt_loop(
         Intended to be the 'plotdir' output of glider.get_path_glider
     show : bool
         Boolean indicating if the plots should be shown before being closed
-    max_workers : int | None
-        Number of workers with which to make the plots.
-        If 1, a normal for loop is used.
-        If None, all cores are used, as determined by os.cpu_count()
-        Else, max_workers is the number of cores used
 
     Returns
     -------
@@ -454,57 +447,18 @@ def eng_tvt_loop(
     _log.info("LOOP: making engineering tvt plots")
     # If doing the loop, remove past plots
     if base_path is not None:
-        utils.rmtree(os.path.join(base_path, tvt_path))
+        utils.rmtree(os.path.join(base_path, TVT_PATH))
 
     eng_dict = eng_plots_to_make(ds)
     vars_toloop = eng_dict.keys()
-    if max_workers == 1:
-        _log.info("Plotting with one worker, not in parallel")
-        for key in vars_toloop:
+    for key in vars_toloop:
+        try:
             eng_tvt_plot(key, ds, eng_dict, base_path=base_path, show=show)
-    else:
-        if max_workers is None:
-            max_workers = max(1, os.cpu_count())  # type: ignore
-        _log.info("Starting parallel plotting with %s workers", max_workers)
-        task_function = functools.partial(
-            eng_tvt_plot,
-            ds=ds,
-            eng_dict=eng_dict,
-            base_path=base_path,
-            show=show,
-        )
-        with concurrent.futures.ProcessPoolExecutor(
-            max_workers=max_workers,
-        ) as executor:
-            executor.map(task_function, vars_toloop)
+        except Exception as e:  # noqa: BLE001
+            _log.error(f"Failed to generate plot for key '{key}': {e}", exc_info=True)
+            continue
 
     _log.info("Completed engineering tvt plots")
-
-
-def sci_timeseries_loop_helper(
-    var: str,
-    ds: xr.Dataset,
-    depth_var: str,
-    base_path: str | None = None,
-    show: bool = False,
-):
-    """
-    See sci_timeseries_loop for variables
-    In short, a small wrapper function that can be passed to
-    concurrent.futures.ProcessPoolExecutor
-    """
-    _log.debug(f"var {var}")
-    sci_timeseries_plot(
-        var, ds, depth_var=depth_var, base_path=base_path, show=show
-    )
-    sci_timesection_gt_plot(
-        var,
-        ds,
-        depth_var=depth_var,
-        base_path=base_path,
-        show=show,
-    )
-    ts_plot(var, ds, base_path=base_path, show=show)
 
 
 def sci_timeseries_loop(
@@ -513,7 +467,6 @@ def sci_timeseries_loop(
     depth_var: str = "depth",
     base_path: str | None = None,
     show: bool = False,
-    max_workers: int | None = 1,
 ):
     """
     A loop/wrapper function to use a timeseries science dataset to make plots
@@ -536,11 +489,6 @@ def sci_timeseries_loop(
         Intended to be the 'plotdir' output of glider.get_path_glider
     show : bool
         Boolean indicating if the plots should be shown before being closed
-    max_workers : int | None
-        Number of workers with which to make the plots.
-        If 1, a normal for loop is used.
-        If None, all cores are used, as determined by os.cpu_count()
-        Else, max_workers is the number of cores used
 
     Returns
     -------
@@ -550,45 +498,29 @@ def sci_timeseries_loop(
     _log.info("LOOP: making science timeseries plots")
     # If doing the loop, remove past plots
     if base_path is not None:
-        utils.rmtree(os.path.join(base_path, timeseries_sci_path))
-        utils.rmtree(os.path.join(base_path, timesection_gt_path))
-        utils.rmtree(os.path.join(base_path, ts_path))
+        utils.rmtree(os.path.join(base_path, TIMESERIES_SCI_PATH))
+        utils.rmtree(os.path.join(base_path, TIMESECTION_GT_PATH))
+        utils.rmtree(os.path.join(base_path, TS_PATH))
 
-    vars_toloop = sci_vars
-    if max_workers == 1:
-        _log.info("Plotting with one worker, not in parallel")
-        for var in vars_toloop:
-            _log.debug(f"var {var}")
-            sci_timeseries_plot(
-                var,
-                ds,
-                depth_var=depth_var,
-                base_path=base_path,
-                show=show,
-            )
-            sci_timesection_gt_plot(
-                var,
-                ds,
-                depth_var=depth_var,
-                base_path=base_path,
-                show=show,
-            )
-            ts_plot(var, ds, base_path=base_path, show=show)
-    else:
-        if max_workers is None:
-            max_workers = max(1, os.cpu_count())  # type: ignore
-        _log.info("Starting parallel plotting with %s workers", max_workers)
-        task_function = functools.partial(
-            sci_timeseries_loop_helper,
-            ds=ds,
+    for var in SCI_VARS:
+        _log.debug(f"var {var}")
+        sci_timeseries_plot(
+            var,
+            ds,
             depth_var=depth_var,
             base_path=base_path,
             show=show,
         )
-        with concurrent.futures.ProcessPoolExecutor(
-            max_workers=max_workers,
-        ) as executor:
-            executor.map(task_function, vars_toloop)
+        sci_timesection_gt_plot(
+            var,
+            ds,
+            depth_var=depth_var,
+            base_path=base_path,
+            show=show,
+        )
+        ts_plot(var, ds, base_path=base_path, show=show)
+    
+    ts_plot("depth", ds, base_path=base_path, show=show)
 
     _log.info("Completed science timeseries plots")
 
@@ -597,7 +529,6 @@ def eng_timeseries_loop(
     ds: xr.Dataset,
     base_path: str | None = None,
     show: bool = False,
-    max_workers: int | None = 1,
 ):
     """
     A loop/wrapper function to use a timeseries engineering dataset to make plots
@@ -616,11 +547,6 @@ def eng_timeseries_loop(
         Intended to be the 'plotdir' output of glider.get_path_glider
     show : bool
         Boolean indicating if the plots should be shown before being closed
-    max_workers : int | None
-        Number of workers with which to make the plots.
-        If 1, a normal for loop is used.
-        If None, all cores are used, as determined by os.cpu_count()
-        Else, max_workers is the number of cores used
 
     Returns
     -------
@@ -630,91 +556,14 @@ def eng_timeseries_loop(
     _log.info("LOOP: making engineering timeseries plots")
     # If doing the loop, remove past plots
     if base_path is not None:
-        utils.rmtree(os.path.join(base_path, timeseries_eng_path))
+        utils.rmtree(os.path.join(base_path, TIMESERIES_ENG_PATH))
 
-    vars_toloop = eng_vars
-    if max_workers == 1:
-        _log.info("Plotting with one worker, not in parallel")
-        for var in vars_toloop:
-            _log.debug(f"var {var}")
-            eng_timeseries_plot(var, ds, base_path=base_path, show=show)
-    else:
-        if max_workers is None:
-            max_workers = max(1, os.cpu_count())  # type: ignore
-        _log.info("Starting parallel plotting with %s workers", max_workers)
-        task_function = functools.partial(
-            eng_timeseries_plot,
-            ds=ds,
-            base_path=base_path,
-            show=show,
-        )
-        with concurrent.futures.ProcessPoolExecutor(
-            max_workers=max_workers,
-        ) as executor:
-            executor.map(task_function, vars_toloop)
+    vars_toloop = ENG_VARS
+    for var in vars_toloop:
+        _log.debug(f"var {var}")
+        eng_timeseries_plot(var, ds, base_path=base_path, show=show)
 
     _log.info("Completed engineering timeseries plots")
-
-
-# def sci_ts_loop(
-#     ds: xr.Dataset,
-#     base_path: str | None = None,
-#     show: bool = False,
-#     max_workers=None,
-# ):
-#     """
-#     A loop/wrapper function to use a timeseries science dataset to make plots
-#     of all sci_vars kyes.
-#     Specifically, for each sci_vars key present in the dataset,
-#     create a ts plot
-
-#     Arguments let the user specify if these plots should be saved, and/or shown
-
-#     Parameters
-#     ----------
-#     ds : xarray Dataset
-#         Timeseries science dataset
-#     base_path : str
-#         The 'base' of the plot path. If None, then the plot will not be saved
-#         Intended to be the 'plotdir' output of glider.get_path_glider
-#     show : bool
-#         Boolean indicating if the plots should be shown before being closed
-#     max_workers : int | None
-#         Number of workers with which to make the plots.
-#         If 1, a normal for loop is used.
-#         If None, all cores are used, as determiend by os.cpu_count()
-#         Else, max_workers is the number of cores used
-
-#     Returns
-#     -------
-#         Nothing
-#     """
-
-#     _log.info("LOOP: making ts plots")
-#     # If doing the loop, remove past plots
-#     if base_path is not None:
-#         utils.rmtree(os.path.join(base_path, ts_path))
-
-#     vars_toloop = sci_vars
-#     if max_workers == 1:
-#         _log.info("Plotting with one worker, not in parallel")
-#         for var in vars_toloop:
-#             _log.debug(f"var {var}")
-#             ts_plot(var, ds, base_path=base_path, show=show)
-#     else:
-#         if max_workers is None:
-#             max_workers = max(1, os.cpu_count()) # type: ignore
-#         _log.info("Starting parallel plotting with %s workers", max_workers)
-#         task_function = functools.partial(
-#             ts_plot,
-#             ds=ds,
-#             base_path=base_path,
-#             show=show,
-#         )
-#         with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as executor:
-#             executor.map(task_function, vars_toloop)
-
-#     _log.info("Completed ts plots")
 
 
 def sci_surface_map_loop(
@@ -725,7 +574,6 @@ def sci_surface_map_loop(
     bar: xr.Dataset | None = None,
     figsize_x: float = 8.5,
     figsize_y: float = 11,
-    max_workers: int | None = 1,
 ):
     """
     A loop/wrapper function to use a timeseries science dataset to make plots
@@ -748,43 +596,27 @@ def sci_surface_map_loop(
         Boolean indicating if the plots should be shown before being closed
     bar : xarray Dataset
         ETOPO dataset with which to make contour lines
-    max_workers : int | None
-        Number of workers with which to make the plots.
-        If 1, a normal for loop is used.
-        If None, all cores are used, as determined by os.cpu_count()
-        Else, max_workers is the number of cores used
 
     Returns
     -------
         Nothing
     """
 
+    valid = ~(np.isnan(ds.longitude) | np.isnan(ds.latitude))
+    if not np.any(valid):
+        _log.warning("No valid coordinates in ds. Skipping surface maps.")
+        return
+
     _log.info("LOOP: making surface maps")
     # If doing the loop, remove past plots
     if base_path is not None:
-        utils.rmtree(os.path.join(base_path, surfacemap_sci_path))
+        utils.rmtree(os.path.join(base_path, SURFACEMAP_SCI_PATH))
 
-    vars_toloop = sci_vars
-    if max_workers == 1:
-        _log.info("Plotting with one worker, not in parallel")
-        for var in vars_toloop:
-            _log.debug(f"var {var}")
-            sci_surface_map(
-                var=var,
-                ds=ds,
-                crs=crs,
-                base_path=base_path,
-                show=show,
-                bar=bar,
-                figsize_x=figsize_x,
-                figsize_y=figsize_y,
-            )
-    else:
-        if max_workers is None:
-            max_workers = max(1, os.cpu_count())  # type: ignore
-        _log.info("Starting parallel plotting with %s workers", max_workers)
-        task_function = functools.partial(
-            sci_surface_map,
+    vars_toloop = SCI_VARS
+    for var in vars_toloop:
+        _log.debug(f"var {var}")
+        sci_surface_map(
+            var=var,
             ds=ds,
             crs=crs,
             base_path=base_path,
@@ -793,10 +625,6 @@ def sci_surface_map_loop(
             figsize_x=figsize_x,
             figsize_y=figsize_y,
         )
-        with concurrent.futures.ProcessPoolExecutor(
-            max_workers=max_workers,
-        ) as executor:
-            executor.map(task_function, vars_toloop)
 
     _log.info("Completed surface maps")
 
@@ -831,48 +659,98 @@ def scatter_plot(
     ds_type: str,
     base_path: str | None = None,
     show: bool = False,
+    lon_var: str = "longitude",
+    lat_var: str = "latitude",
+    color_by_time: bool = True,
+    time_var: str = "time",
+    cmap: str = "viridis",
 ):
     """
     Saves the plot to 'scatter_path' folder within 'base_path'
 
     Parameters
     ----------
-    ds : xarray dataset
+    ds : xarray.Dataset
         Science, engineering, or raw timeseries dataset.
     ds_type : str
-        dataset (timeseries) type: one of 'sci', 'eng', or 'raw'
-    base_path : str
-        The 'base' of the plot path. If None, then the plot will not be saved
-        Intended to be the 'plotdir' output of glider.get_path_glider
-    show : bool
-        Boolean indicating if the plots should be shown before being closed
+        Dataset (timeseries) type: one of 'sci', 'eng', or 'raw'.
+    base_path : str | None, default None
+        The 'base' of the plot path. If None, then the plot will not be saved.
+        Intended to be the 'plotdir' output of glider.get_path_glider.
+    show : bool, default False
+        Boolean indicating if the plots should be shown before being closed.
+    lon_var : str, default "longitude"
+        Variable name in `ds` to use for longitude.
+    lat_var : str, default "latitude"
+        Variable name in `ds` to use for latitude.
+    color_by_time : bool, default True
+        Whether to color-code points by timestamp.
+    time_var : str, default "time"
+        Variable/coordinate name in `ds` to use for time values.
+    cmap : str, default "viridis"
+        Colormap name used when `color_by_time` is True.
 
     Returns
     -------
-        matplotlib.Figure.figure object
-
+    matplotlib.figure.Figure
+        The generated figure object.
     """
 
     # Prep
     _log.info(f"Making basic scatter plot for {ds_type} timeseries")
-    deployment = ds.deployment_name
-    title_str = f"{deployment}: All points for {ds_type} timeseries"
+    deployment_name = utils.get_deployment_name(ds)
+    title_str = (
+        f"{deployment_name}: All {lat_var}/{lon_var} points for {ds_type} "
+        "timeseries"
+    )
+
+    valid = ~(np.isnan(ds[lon_var]) | np.isnan(ds[lat_var]))
+    if not np.any(valid):
+        _log.warning(f"No valid {lat_var}/{lon_var} points in ds for {ds_type}. Skipping scatter plot.")
+        return None
+    ds = ds.where(valid, drop=True)
 
     # Plot
-    fig, ax = plt.subplots(figsize=(8, 6))
-    ax.scatter(ds.longitude, ds.latitude, s=3)
+    fig, ax = plt.subplots(figsize=(11, 8.5))
+
+    if color_by_time:
+        # Convert xarray/numpy datetime64 array to matplotlib date floats
+        time_nums = mdates.date2num(ds[time_var].values)
+        sc = ax.scatter(
+            ds[lon_var],
+            ds[lat_var],
+            c=time_nums,
+            cmap=cmap,
+            s=3,
+        )
+
+        # Dynamic, compact date ticks and formatting for the colorbar
+        locator = mdates.AutoDateLocator()
+        # formatter = mdates.ConciseDateFormatter(locator)
+        formatter = mdates.DateFormatter(XAXIS_FORMAT)
+        cbar = fig.colorbar(sc, ax=ax, ticks=locator, format=formatter)
+        cbar.set_label("Time", size=LABEL_SIZE)
+    else:
+        ax.scatter(ds[lon_var], ds[lat_var], s=3)
+
+    # ax.tick_params(axis="x", rotation=30)
+    # plt.setp(
+    #      ax.get_xticklabels(), rotation=30, ha="right", rotation_mode="anchor"
+    # )
 
     # Labels and title
-    ax.set_xlabel("Longitude", size=label_size)
-    ax.set_ylabel("Latitude", size=label_size)
-    ax.set_title(title_str, size=title_size)
+    ax.set_xlabel("Longitude", size=LABEL_SIZE)
+    ax.set_ylabel("Latitude", size=LABEL_SIZE)
+    ax.set_title(title_str, loc="left", wrap=True, pad=16, size=TITLE_SIZE)
+    for label in ax.get_xticklabels(which="major"):
+        label.set(rotation=15, horizontalalignment="center")
     ax.grid(True)
 
     if base_path is not None:
         fname = os.path.join(
             base_path,
-            scatter_path,
-            f"{deployment}_{ds_type}_scatter.png",
+            SCATTER_PATH,
+            f"{deployment_name}_{ds_type}_scatter.png",
         )
         save_plot(fig, fname)
 
@@ -916,7 +794,14 @@ def scatter_drop_plot(
 
     # Prep
     _log.info(f"Making drop scatter plot for {ds_type} timeseries")
-    deployment = ds.deployment_name
+    deployment_name = utils.get_deployment_name(ds)
+
+    valid = ~(np.isnan(ds.longitude) | np.isnan(ds.latitude))
+    if not np.any(valid):
+        _log.warning(f"No valid coordinates in ds for {ds_type}. Skipping drop scatter plot.")
+        return None
+    ds = ds.where(valid, drop=True)
+    todrop = todrop[valid.values]
 
     color_kept = "#0072B2"  # Blue
     color_dropped = "#D55E00"  # Orange
@@ -928,11 +813,11 @@ def scatter_drop_plot(
     ax.scatter(ds.longitude, ds.latitude, c=colors, s=3)
 
     # Labels and title
-    ax.set_xlabel("Longitude", size=label_size)
-    ax.set_ylabel("Latitude", size=label_size)
+    ax.set_xlabel("Longitude", size=LABEL_SIZE)
+    ax.set_ylabel("Latitude", size=LABEL_SIZE)
     ax.set_title(
-        f"{deployment}: Dropped points for {ds_type} timeseries",
-        size=title_size,
+        f"{deployment_name}: Dropped points for {ds_type} timeseries",
+        size=TITLE_SIZE,
     )
     ax.grid(True)
 
@@ -946,8 +831,8 @@ def scatter_drop_plot(
     if base_path is not None:
         fname = os.path.join(
             base_path,
-            scatter_path,
-            f"{deployment}_{ds_type}_dropped.png",
+            SCATTER_PATH,
+            f"{deployment_name}_{ds_type}_dropped.png",
         )
         save_plot(fig, fname)
 
@@ -986,15 +871,15 @@ def sci_timesection_plot(
         matplotlib.Figure.figure object
     """
 
-    if var not in list(ds.data_vars):
-        _log.info("Variable name %s not present in ds. Skipping plot", var)
-        return
     if var in ["profile_index"]:
         _log.info("Skipping %s because it is not relevant", var)
         return
+    if var not in list(ds.data_vars):
+        _log.info("Variable name %s not present in ds. Skipping plot", var)
+        return
 
     _log.info(f"Making timesection plot for variable {var}")
-    deployment = ds.deployment_name
+    deployment_name = utils.get_deployment_name(ds)
     # glider = utils.split_deployment(deployment)[0]
     ds = ds.dropna(dim="depth", how="all")
 
@@ -1002,28 +887,29 @@ def sci_timesection_plot(
     std = np.nanstd(ds[var])
     mean = np.nanmean(ds[var])
 
-    p1 = ax.pcolormesh(ds.time, ds.depth, adj_var(ds, var), cmap=sci_vars[var])
-    fig.colorbar(p1).set_label(label=adj_var_label(ds, var), size=label_size)
+    p1 = ax.pcolormesh(ds.time, ds.depth, _adj_var(ds, var), cmap=SCI_COLORS[var])
+    fig.colorbar(p1).set_label(label=_adj_var_label(ds, var), size=LABEL_SIZE)
     ax.invert_yaxis()
 
     ax.set_title(
-        f"Deployment {deployment} - time section\n std={std:0.2f} mean={mean:0.2f}",
+        f"Deployment {deployment_name} - time section\n std={std:0.2f} mean={mean:0.2f}",
         size=14,
     )  # use set_title so that title is centered over the plot
-    ax.set_xlabel("Time", size=label_size)
-    ax.set_ylabel("Depth [m]", size=label_size)
+    ax.set_xlabel("Time", size=LABEL_SIZE)
+    ax.set_ylabel("Depth [m]", size=LABEL_SIZE)
     # t = ax.text(0, -0.18, caption, horizontalalignment='left', verticalalignment='center', transform=ax.transAxes, wrap=True)
 
     # for label in ax.get_xticklabels(which='major'):
-    #     label.set(rotation=15, horizontalalignment='center')
+    #      label.set(rotation=15, horizontalalignment='center')
+    ax.xaxis.set_major_formatter(mdates.DateFormatter(XAXIS_FORMAT))
     fig.autofmt_xdate()
     # fig_cnt += 1
 
     if base_path is not None:
         fname = os.path.join(
             base_path,
-            timesection_path,
-            f"{deployment}_{var}_timesection.png",
+            TIMESECTION_PATH,
+            f"{deployment_name}_{var}_timesection.png",
         )
         save_plot(fig, fname)
 
@@ -1061,16 +947,22 @@ def sci_spatialsection_plot(
         matplotlib.Figure.figure object
     """
 
-    if var not in list(ds.data_vars):
-        _log.info("Variable name %s not present in ds. Skipping plot", var)
-        return
     if var in ["profile_index"]:
         _log.info("Skipping %s because it is not relevant", var)
         return
+    if var not in list(ds.data_vars):
+        _log.info("Variable name %s not present in ds. Skipping plot", var)
+        return
 
     _log.info(f"Making spatialsection plot for variable {var}")
-    deployment = ds.deployment_name
+    deployment_name = utils.get_deployment_name(ds)
     ds = ds.dropna(dim="depth", how="all")
+
+    valid = ~(np.isnan(ds.longitude) | np.isnan(ds.latitude))
+    if np.count_nonzero(valid) < 2:
+        _log.warning("Not enough valid coordinates in ds for spatial section. Skipping plot.")
+        return
+    ds = ds.where(valid, drop=True)
 
     fig, axs = plt.subplots(1, 2, figsize=(11, 8.5), sharey=True)
     std = np.nanstd(ds[var])
@@ -1081,12 +973,12 @@ def sci_spatialsection_plot(
     axs[0].pcolormesh(
         ds0.longitude,
         ds0.depth,
-        adj_var(ds0, var),
-        cmap=sci_vars[var],
+        _adj_var(ds0, var),
+        cmap=SCI_COLORS[var],
     )
     axs[0].invert_yaxis()
-    axs[0].set_xlabel("Longitude [Deg]", size=label_size)
-    axs[0].set_ylabel("Depth [m]", size=label_size)
+    axs[0].set_xlabel("Longitude [Deg]", size=LABEL_SIZE)
+    axs[0].set_ylabel("Depth [m]", size=LABEL_SIZE)
     axs[0].text(
         0.05,
         0.95,
@@ -1104,13 +996,13 @@ def sci_spatialsection_plot(
     p2 = axs[1].pcolormesh(
         ds1.latitude,
         ds1.depth,
-        adj_var(ds1, var),
-        cmap=sci_vars[var],
+        _adj_var(ds1, var),
+        cmap=SCI_COLORS[var],
     )
-    fig.colorbar(p2).set_label(label=adj_var_label(ds, var), size=label_size)
+    fig.colorbar(p2).set_label(label=_adj_var_label(ds, var), size=LABEL_SIZE)
     # axs[1].invert_yaxis()
 
-    axs[1].set_xlabel("Latitude [Deg]", size=label_size)
+    axs[1].set_xlabel("Latitude [Deg]", size=LABEL_SIZE)
     axs[1].text(
         0.05,
         0.95,
@@ -1125,8 +1017,8 @@ def sci_spatialsection_plot(
     # axs[1].set_ylabel(f"Depth [m]", size=14)
 
     fig.suptitle(
-        f"Deployment {deployment} - spatial section\n std={std:0.2f} mean={mean:0.2f}",
-        size=title_size,
+        f"Deployment {deployment_name} - spatial section\n std={std:0.2f} mean={mean:0.2f}",
+        size=TITLE_SIZE,
     )
 
     # t = fig.text(0, -0.18, caption, horizontalalignment='left', verticalalignment='center', transform=axs[0].transAxes, wrap=True)
@@ -1140,8 +1032,8 @@ def sci_spatialsection_plot(
     if base_path is not None:
         fname = os.path.join(
             base_path,
-            spatialsection_path,
-            f"{deployment}_{var}_spatialSections.png",
+            SPATIALSECTION_PATH,
+            f"{deployment_name}_{var}_spatialSections.png",
         )
         save_plot(fig, fname)
 
@@ -1180,11 +1072,11 @@ def sci_spatialgrid_plot(
         matplotlib.Figure.figure object
     """
 
-    if var not in list(ds.data_vars):
-        _log.info("Variable name %s not present in ds. Skipping plot", var)
-        return
     if var in ["profile_index"]:
         _log.info("Skipping %s because it is not relevant", var)
+        return
+    if var not in list(ds.data_vars):
+        _log.info("Variable name %s not present in ds. Skipping plot", var)
         return
 
     _log.info(f"Making spatialgrid plot for variable {var}")
@@ -1198,8 +1090,14 @@ def sci_spatialgrid_plot(
         wspace=0.05,
         hspace=0.05,
     )
-    deployment = ds.deployment_name
+    deployment_name = utils.get_deployment_name(ds)
     ds = ds.dropna(dim="depth", how="all")
+
+    valid = ~(np.isnan(ds.longitude) | np.isnan(ds.latitude))
+    if np.count_nonzero(valid) < 2:
+        _log.warning("Not enough valid coordinates in ds for spatial grid. Skipping plot.")
+        return
+    ds = ds.where(valid, drop=True)
 
     fig = plt.figure(figsize=(11, 8.5))
 
@@ -1216,47 +1114,46 @@ def sci_spatialgrid_plot(
         ds.longitude,
         ds.latitude,
         c=ds[var].sel(depth=0, method="nearest"),
-        cmap=sci_vars[var],
+        cmap=SCI_COLORS[var],
     )
 
-    ax0.set_ylabel("Latitude [Deg]", size=label_size)
+    ax0.set_ylabel("Latitude [Deg]", size=LABEL_SIZE)
     ax0.set_xticks([])
     ax0.set_xticklabels([])
 
-    # ax0.scatter(sci_ds.longitude, sci_ds.latitude, c=sci_ds[var], cmap=sci_vars[var])
     ds1 = ds.sortby("longitude")
     ax1.pcolormesh(
-        ds1.longitude, ds1.depth, adj_var(ds1, var), cmap=sci_vars[var]
+        ds1.longitude, ds1.depth, _adj_var(ds1, var), cmap=SCI_COLORS[var]
     )
-    ax1.set_ylabel("Depth [m]", size=label_size)
-    ax1.set_xlabel("Longitude [Deg]", size=label_size)
+    ax1.set_ylabel("Depth [m]", size=LABEL_SIZE)
+    ax1.set_xlabel("Longitude [Deg]", size=LABEL_SIZE)
     ax1.invert_yaxis()
 
     ds2 = ds.sortby("latitude")
     ax2.pcolormesh(
         ds2.depth,
         ds2.latitude,
-        np.transpose(adj_var(ds2, var).values),
-        cmap=sci_vars[var],
+        np.transpose(_adj_var(ds2, var).values),
+        cmap=SCI_COLORS[var],
         # shading="gouraud",
     )
-    ax2.set_xlabel("Depth [m]", size=label_size)
+    ax2.set_xlabel("Depth [m]", size=LABEL_SIZE)
     ax2.set_yticks([])
     ax2.set_yticklabels([])
 
     fig.colorbar(p, location="top", ax=[ax2, ax0]).set_label(
-        label=adj_var_label(ds, var),
-        size=label_size,
+        label=_adj_var_label(ds, var),
+        size=LABEL_SIZE,
     )
     fig.suptitle(
-        f"Deployment {deployment} - spatial grid", size=title_size
+        f"Deployment {deployment_name} - spatial grid", size=TITLE_SIZE
     )
 
     if base_path is not None:
         fname = os.path.join(
             base_path,
-            spatialgrid_path,
-            f"{deployment}_{var}_spatialGrids.png",
+            SPATIALGRID_PATH,
+            f"{deployment_name}_{var}_spatialGrids.png",
         )
         save_plot(fig, fname)
 
@@ -1267,7 +1164,7 @@ def sci_spatialgrid_plot(
     return fig
 
 
-def eng_plots_to_make(ds: xr.Dataset):
+def eng_plots_to_make(ds: xr.Dataset) -> dict:
     """
     Create dictionary used to make engineering plots.
     This output is intended to be passed to eng_tvt_plot()
@@ -1279,73 +1176,141 @@ def eng_plots_to_make(ds: xr.Dataset):
 
     Returns
     -------
-    Dictionary used by eng_tvt_plot to make plots
+    dict
+        Dictionary used by eng_tvt_plot to make plots.
     """
+    plots_to_make = {}
 
-    da_c_tdepth = ds["c_dive_target_depth"].dropna(dim="time")
-    da_c_mdepth = ds["m_depth"].interp(time=da_c_tdepth.time)
-
-    da_ctd_depth = ds["depth_ctd"].dropna(dim="time")
-    da_ctd_mdepth = ds["m_depth"].interp(time=da_ctd_depth.time)
-    da_ctd_diff = da_ctd_depth - da_ctd_mdepth
-
-    plots_to_make = {
-        "oilVol": {
+    # 1. oilVol
+    req_oil = ["c_de_oil_vol", "m_de_oil_vol"]
+    if all(v in ds for v in req_oil):
+        plots_to_make["oilVol"] = {
             "X": ds["c_de_oil_vol"],
             "Y": [ds["m_de_oil_vol"]],
             "C": ["C0"],
             "cb": None,
-        },
-        "diveEnergy": {
+        }
+    else:
+        missing = [v for v in req_oil if v not in ds]
+        _log.warning("Skipping 'oilVol' plot: missing variable(s) %s in dataset", missing)
+
+    # 2. diveEnergy
+    req_energy = ["m_tot_num_inflections", "m_coulomb_amphr", "m_coulomb_amphr_total"]
+    if all(v in ds for v in req_energy):
+        plots_to_make["diveEnergy"] = {
             "X": ds["m_tot_num_inflections"],
             "Y": [ds["m_coulomb_amphr"], ds["m_coulomb_amphr_total"]],
             "C": ["C0", "C1"],
             "cb": None,
-        },
-        "diveDepth": {
-            "X": da_c_tdepth,
-            "Y": [da_c_mdepth],
-            "C": ["C0"],
-            "cb": None,
-        },
-        "diveDepthComp": {
-            "X": da_ctd_depth,
-            "Y": [da_ctd_mdepth],
-            "C": [da_ctd_diff],
-            "cb": "depth diff (ctd minus measured)",
-            # "cb": "diff(depth_ctd, depth_measured)",
-            # "C": ["C0"],
-            # "cb": None,
-        },
-        "diveAmpHr": {
+        }
+    else:
+        missing = [v for v in req_energy if v not in ds]
+        _log.warning("Skipping 'diveEnergy' plot: missing variable(s) %s in dataset", missing)
+
+    # # 3. diveDepth
+    # req_divedepth = ["c_dive_target_depth", "m_depth"]
+    # if all(v in ds for v in req_divedepth):
+    #     try:
+    #         da_c_tdepth = ds["c_dive_target_depth"].dropna(dim="time")
+    #         da_c_mdepth = ds["m_depth"].interp(time=da_c_tdepth.time)
+    #         plots_to_make["diveDepth"] = {
+    #             "X": da_c_tdepth,
+    #             "Y": [da_c_mdepth],
+    #             "C": ["C0"],
+    #             "cb": None,
+    #         }
+    #     except Exception as e: 
+    #         _log.warning("Skipping 'diveDepth' plot due to processing error: %s", e)
+    # else:
+    #     missing = [v for v in req_divedepth if v not in ds]
+    #     _log.warning("Skipping 'diveDepth' plot: missing variable(s) %s in dataset", missing)
+
+    # 4. diveDepthComp
+    req_comp = ["depth_ctd", "m_depth"]
+    if all(v in ds for v in req_comp):
+        try:
+            da_ctd_depth = ds["depth_ctd"].dropna(dim="time")
+            da_ctd_mdepth = ds["m_depth"].interp(time=da_ctd_depth.time)
+            da_ctd_diff = da_ctd_depth - da_ctd_mdepth
+            plots_to_make["diveDepthComp"] = {
+                "X": da_ctd_depth,
+                "Y": [da_ctd_mdepth],
+                "C": [da_ctd_diff],
+                "cb": "depth diff (ctd minus measured)",
+            }
+        except Exception as e:  # noqa: BLE001
+            _log.warning("Skipping 'diveDepthComp' plot due to processing error: %s", e)
+    else:
+        missing = [v for v in req_comp if v not in ds]
+        _log.warning("Skipping 'diveDepthComp' plot: missing variable(s) %s in dataset", missing)
+
+    # 5. diveAmpHr
+    req_amphr = ["m_depth", "m_coulomb_amphr"]
+    if all(v in ds for v in req_amphr):
+        plots_to_make["diveAmpHr"] = {
             "X": ds["m_depth"],
             "Y": [ds["m_coulomb_amphr"]],
             "C": ["C0"],
             "cb": None,
-        },
-        "leakDetect": {
-            "X": ds["time"],
-            "Y": [
-                ds["m_leakdetect_voltage"].rolling(time=900, min_periods=10).mean(),
-                ds["m_leakdetect_voltage_forward"]
-                .rolling(time=900, min_periods=10)
-                .mean(),
-                ds["m_leakdetect_voltage_science"]
-                .rolling(time=900, min_periods=10)
-                .mean(),
-            ],
-            "C": ["C0", "C1", "C2"],
-            "cb": None,
-        },
-        "vacuumDepth": {
+        }
+    else:
+        missing = [v for v in req_amphr if v not in ds]
+        _log.warning("Skipping 'diveAmpHr' plot: missing variable(s) %s in dataset", missing)
+
+    # 6. leakDetect (30-minute rolling average via Pandas bridge)
+    leak_vars = [
+        "m_leakdetect_voltage",
+        "m_leakdetect_voltage_forward",
+        "m_leakdetect_voltage_science",
+    ]
+    if "time" in ds:
+        y_list = []
+        c_list = []
+        colors = ["C0", "C1", "C2"]
+        for i, var in enumerate(leak_vars):
+            if var in ds:
+                try:
+                    # Leverage Pandas for time-based rolling offset ("30min")
+                    smoothed_series = (
+                        ds[var]
+                        .to_series()
+                        .rolling("30min", min_periods=1)
+                        .mean()
+                    )
+                    smoothed_var = smoothed_series.to_xarray()
+                    y_list.append(smoothed_var)
+                    c_list.append(colors[i])
+                except Exception as e:  # noqa: BLE001
+                    _log.warning("Could not compute 30-minute rolling average for '%s': %s", var, e)
+            else:
+                _log.warning("Variable '%s' missing for 'leakDetect' plot", var)
+
+        if y_list:
+            plots_to_make["leakDetect"] = {
+                "X": ds["time"],
+                "Y": y_list,
+                "C": c_list,
+                "cb": None,
+            }
+        else:
+            _log.warning("Skipping 'leakDetect' plot: no valid leak detect variables present in dataset")
+    else:
+        _log.warning("Skipping 'leakDetect' plot: 'time' variable missing in dataset")
+
+    # 7. vacuumDepth
+    req_vac = ["time", "m_vacuum", "m_depth"]
+    if all(v in ds for v in req_vac):
+        plots_to_make["vacuumDepth"] = {
             "X": ds["time"],
             "Y": [ds["m_vacuum"]],
             "C": [ds["m_depth"]],
             "cb": "m_depth",
-        },
-    }
+        }
+    else:
+        missing = [v for v in req_vac if v not in ds]
+        _log.warning("Skipping 'vacuumDepth' plot: missing variable(s) %s in dataset", missing)
 
-    return plots_to_make
+    return plots_to_make    
 
 
 def eng_tvt_plot(
@@ -1361,68 +1326,70 @@ def eng_tvt_plot(
 
     Parameters
     ----------
+    key : str
+        The name of the variable key from eng_dict to plot
     ds : xarray dataset
         Timeseries glider raw dataset.
-    eng_dict : dictionary
+    eng_dict : dict
         Dictionary produced by eng_plots_to_make()
-        Used by this function to get
-    key : str
-        The name of the variable (i.e., key from eng_dict) to plot
-    base_path : str
-        The 'base' of the plot path. If None, then the plot will not be saved
-        Intended to be the 'plotdir' output of glider.get_path_glider
+    base_path : str or None
+        The 'base' of the plot path. If None, plot is not saved
     show : bool
         Boolean indicating if the plots should be shown before being closed
 
     Returns
     -------
-        matplotlib.Figure.figure object
+    matplotlib.figure.Figure or None
     """
+    if key not in eng_dict:
+        _log.warning("Key '%s' not present in eng_dict. Skipping tvt plot.", key)
+        return None
 
-    if key not in list(eng_dict.keys()):
-        raise ValueError(
-            f"Variable name {key} not present in eng_dict. Skipping plot"
-        )
+    plot_info = eng_dict[key]
+    if plot_info is None or plot_info.get("X") is None or not plot_info.get("Y"):
+        _log.warning("Incomplete data for key '%s' in eng_dict. Skipping tvt plot.", key)
+        return None
 
-    deployment = ds.deployment_name
-    _log.info(f"Making tvt plot for dictionary key {key}")
+    deployment_name = utils.get_deployment_name(ds)
+    _log.info("Making tvt plot for dictionary key %s", key)
 
     fig, ax = plt.subplots(figsize=(8.5, 8.5))
 
-    for i in range(len(eng_dict[key]["Y"])):
+    for i in range(len(plot_info["Y"])):
         if key == "oilVol":
-            plot = ax.scatter(eng_dict[key]["X"], eng_dict[key]["Y"][i])
+            plot = ax.scatter(plot_info["X"], plot_info["Y"][i])
         else:
             plot = ax.scatter(
-                eng_dict[key]["X"],
-                eng_dict[key]["Y"][i],
-                label=eng_dict[key]["Y"][i].name,
-                c=eng_dict[key]["C"][i],
+                plot_info["X"],
+                plot_info["Y"][i],
+                label=getattr(plot_info["Y"][i], "name", None),
+                c=plot_info["C"][i],
             )
 
-        if eng_dict[key]["cb"] is not None:
+        if plot_info["cb"] is not None:
             cbar = fig.colorbar(plot)
-            cbar.set_label(eng_dict[key]["cb"])
+            cbar.set_label(plot_info["cb"])
 
-    ax.set_xlabel(eng_dict[key]["X"].name, size=label_size)
-    ax.set_ylabel(eng_dict[key]["Y"][0].name, size=label_size)
+    x_name = getattr(plot_info["X"], "name", "X")
+    y_name = getattr(plot_info["Y"][0], "name", "Y")
 
-    if len(eng_dict[key]["C"]) > 1:
-        if key == "DiveEnergy":
+    ax.set_xlabel(x_name, size=LABEL_SIZE)
+    ax.set_ylabel(y_name, size=LABEL_SIZE)
+
+    if len(plot_info["C"]) > 1:
+        if key.lower() == "diveenergy":
             ax.legend(loc="upper left")
         else:
             ax.legend(loc="best")
 
-    if eng_dict[key]["X"].name == "time":
+    if x_name == "time":
         fig.autofmt_xdate()
 
-    ax.set_title(
-        f"Deployment {deployment}", size=title_size
-    )
+    ax.set_title(f"Deployment {deployment_name}", size=TITLE_SIZE)
 
     if base_path is not None:
         fname = os.path.join(
-            base_path, tvt_path, f"{deployment}_{key}_engtvt.png"
+            base_path, TVT_PATH, f"{deployment_name}_{key}_engtvt.png"
         )
         save_plot(fig, fname)
 
@@ -1466,27 +1433,26 @@ def eng_timeseries_plot(
         return
 
     _log.info(f"Making eng timeseries plot for variable {var}")
-    deployment = ds.deployment_name
+    deployment_name = utils.get_deployment_name(ds)
 
     fig, ax = plt.subplots(figsize=(11, 8.5))
 
-    ax.set_xlabel("Time", size=label_size)
-    ax.set_ylabel(adj_var_label(ds, var), size=label_size)
+    ax.set_xlabel("Time", size=LABEL_SIZE)
+    ax.set_ylabel(_adj_var_label(ds, var), size=LABEL_SIZE)
     # ax.invert_yaxis()
     ax.set_title(
-        f"Deployment {deployment} - timeseries", size=title_size
+        f"Deployment {deployment_name} - timeseries", size=TITLE_SIZE
     )
 
     ax.scatter(ds.time, ds[var], s=3)
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d %H:%M"))
-    # fig.colorbar(p, location="right").set_label(adj_var_label(ds, var), size=label_size)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter(XAXIS_FORMAT))
     fig.autofmt_xdate()
 
     if base_path is not None:
         fname = os.path.join(
             base_path,
-            timeseries_eng_path,
-            f"{deployment}_{var}_timeseries.png",
+            TIMESERIES_ENG_PATH,
+            f"{deployment_name}_{var}_timeseries.png",
         )
         save_plot(fig, fname)
 
@@ -1537,31 +1503,32 @@ def sci_timeseries_plot(
         return
 
     _log.info(f"Making sci timeseries plot for variable {var}")
-    deployment = ds.deployment_name
+    deployment_name = utils.get_deployment_name(ds)
 
     fig, ax = plt.subplots(figsize=(11, 8.5))
 
-    ax.set_xlabel("Time", size=label_size)
-    ax.set_ylabel("Depth [m]", size=label_size)
+    ax.set_xlabel("Time", size=LABEL_SIZE)
+    ax.set_ylabel("Depth [m]", size=LABEL_SIZE)
     ax.invert_yaxis()
     ax.set_title(
-        f"Deployment {deployment} - timeseries", size=title_size
+        f"Deployment {deployment_name} - timeseries", size=TITLE_SIZE
     )
 
     p = ax.scatter(
-        ds.time, ds[depth_var], c=adj_var(ds, var), cmap=sci_vars[var], s=3
+        ds.time, ds[depth_var], c=_adj_var(ds, var), cmap=SCI_COLORS[var], s=3
     )
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d %H:%M"))
     fig.colorbar(p, location="right").set_label(
-        adj_var_label(ds, var), size=label_size
+        _adj_var_label(ds, var), size=LABEL_SIZE
     )
+
+    ax.xaxis.set_major_formatter(mdates.DateFormatter(XAXIS_FORMAT))
     fig.autofmt_xdate()
 
     if base_path is not None:
         fname = os.path.join(
             base_path,
-            timeseries_sci_path,
-            f"{deployment}_{var}_timeseries.png",
+            TIMESERIES_SCI_PATH,
+            f"{deployment_name}_{var}_timeseries.png",
         )
         save_plot(fig, fname)
 
@@ -1628,8 +1595,8 @@ def sci_timesection_gt_plot(
     _log.info(
         f"Making sci timesection plot for variable {var}, using glidertools",
     )
-    deployment = ds.deployment_name
-    title_str = f"Deployment {deployment} - time section"
+    deployment_name = utils.get_deployment_name(ds)
+    title_str = f"Deployment {deployment_name} - time section"
     if robust:
         title_str += " - [0.5, 99.5] percentiles"
 
@@ -1639,20 +1606,20 @@ def sci_timesection_gt_plot(
 
     fig, ax = plt.subplots(figsize=(11, 8.5))
     ax = gt.plot(
-        x, y, adj_var(dat, var), cmap=sci_vars[var], ax=ax, robust=robust
+        x, y, _adj_var(dat, var), cmap=SCI_COLORS[var], ax=ax, robust=robust
     )
-    ax.set_xlabel("Profile", size=label_size) # type: ignore
-    ax.set_ylabel("Depth [m]", size=label_size) # type: ignore
-    ax.set_title(title_str, size=title_size) # type: ignore
+    ax.set_xlabel("Profile", size=LABEL_SIZE) # type: ignore
+    ax.set_ylabel("Depth [m]", size=LABEL_SIZE) # type: ignore
+    ax.set_title(title_str, size=TITLE_SIZE) # type: ignore
 
     # Sometimes glidertools won't plot label, so guarantee it
-    ax.cb.set_label(adj_var_label(ds, var), size=label_size)  # type: ignore
+    ax.cb.set_label(_adj_var_label(ds, var), size=LABEL_SIZE)  # type: ignore
 
     if base_path is not None:
         fname = os.path.join(
             base_path,
-            timesection_gt_path,
-            f"{deployment}_{var}_gt.png",
+            TIMESECTION_GT_PATH,
+            f"{deployment_name}_{var}_gt.png",
         )
         save_plot(fig, fname)
 
@@ -1666,6 +1633,9 @@ def sci_timesection_gt_plot(
 def ts_plot(
     var: str,
     ds: xr.Dataset,
+    *,
+    salinity_var: str = "salinity",
+    temp_var: str = "potential_temperature",
     base_path: str | None = None,
     show: bool = False,
 ):
@@ -1677,9 +1647,12 @@ def ts_plot(
     ----------
     ds : xarray dataset
         Timeseries glider science dataset.
-        This is intended to be produced by slocum.binary_to_nc
     var : str
         The name of the variable to plot
+    salinity_var : str
+        The name of the salinity variable in the dataset
+    temp_var : str
+        The name of the temperature variable in the dataset
     base_path : str
         The 'base' of the plot path. If None, then the plot will not be saved
         Intended to be the 'plotdir' output of glider.get_path_glider
@@ -1691,7 +1664,7 @@ def ts_plot(
         matplotlib.Figure.figure object
     """
 
-    if var not in list(ds.data_vars):
+    if var not in ds:
         _log.info(f"Variable name {var} not present in ds. Skipping plot")
         return
 
@@ -1700,9 +1673,8 @@ def ts_plot(
         return
 
     _log.info(f"Making ts plot for variable {var}")
-    deployment = ds.deployment_name
-    start = ds.deployment_start[0:10]
-    end = ds.deployment_end[0:10]
+    deployment_name = utils.get_deployment_name(ds)
+    start, end = utils.get_date_start_end(ds)
 
     Sg, Tg, sigma = utils.calc_ts(ds)
 
@@ -1711,28 +1683,26 @@ def ts_plot(
     C0 = ax.contour(Sg, Tg, sigma, colors="grey", zorder=1)
     plt.clabel(C0, colors="k", fontsize=9)
     p0 = ax.scatter(
-        ds.salinity,
-        ds.potential_temperature,
-        c=adj_var(ds, var),
-        cmap=sci_vars[var],
-        s=5,
+        ds[salinity_var],
+        ds[temp_var],
+        c=_adj_var(ds, var),
+        cmap=SCI_COLORS[var],
+        s=3,
     )
     fig.colorbar(
         p0,
         orientation="vertical",
         location="right",
         shrink=1,
-    ).set_label(label=adj_var_label(ds, var), size=label_size)
+    ).set_label(label=_adj_var_label(ds, var), size=LABEL_SIZE)
 
-    ax.set_title(f"{deployment} from {start} to {end}", size=title_size)
-    ax.set_xlabel(adj_var_label(ds, "salinity"), size=label_size)
-    ax.set_ylabel(adj_var_label(ds, "potential_temperature"), size=label_size)
-    # ax.set_xlabel("Salinity [PSU]", size=label_size)
-    # ax.set_ylabel("Potential temperature [°C]", size=label_size)
+    ax.set_title(f"{deployment_name} from {start} to {end}", size=TITLE_SIZE)
+    ax.set_xlabel(_adj_var_label(ds, salinity_var), size=LABEL_SIZE)
+    ax.set_ylabel(_adj_var_label(ds, temp_var), size=LABEL_SIZE)
 
     if base_path is not None:
         fname = os.path.join(
-            base_path, ts_path, f"{deployment}_{var}_tsPlot.png"
+            base_path, TS_PATH, f"{deployment_name}_{var}_tsPlot.png"
         )
         save_plot(fig, fname)
 
@@ -1806,10 +1776,15 @@ def sci_surface_map(
         _log.info("Variable name %s not present in ds. Skipping plot", var)
         return
 
+    valid = ~(np.isnan(ds.longitude) | np.isnan(ds.latitude))
+    if not np.any(valid):
+        _log.warning("No valid coordinates in ds for surface map. Skipping plot.")
+        return
+    ds = ds.where(valid, drop=True)
+
     _log.info(f"Making surface map for variable {var}")
-    deployment = ds.deployment_name
-    start = ds.deployment_start[0:10]
-    end = ds.deployment_end[0:10]
+    deployment_name = utils.get_deployment_name(ds)
+    start, end = utils.get_date_start_end(ds)
 
     map_lon_border = 0.1
     map_lat_border = 0.2
@@ -1853,19 +1828,19 @@ def sci_surface_map(
     # Special considerations for profile_index
     if var == "profile_index":
         c = ds["profile"]
-        title = f"{deployment}: {var}\nfrom {start} to {end}"
+        title = f"{deployment_name}: {var}\nfrom {start} to {end}"
         cbar_label = "profile_index [1]"
     else:
         c = ds[var].where(ds.depth <= 10, drop=True).mean(dim="depth")
-        title = f"{deployment}: 0 - 10m average {var}\nfrom {start} to {end}"
-        cbar_label = adj_var_label(ds, var)
+        title = f"{deployment_name}: 0 - 10m average {var}\nfrom {start} to {end}"
+        cbar_label = _adj_var_label(ds, var)
 
     # Scatter plot data given data, colored by values in the top 10m
     p = ax.scatter(
         ds.longitude,
         ds.latitude,
         c=c,
-        cmap=sci_vars[var],
+        cmap=SCI_COLORS[var],
         s=10,
         zorder=2.5,
         transform=ccrs.PlateCarree(),
@@ -1887,15 +1862,15 @@ def sci_surface_map(
     # Add colorbar and title
     fig.colorbar(p, ax=ax, shrink=0.6, location="right").set_label(
         label=cbar_label,
-        size=label_size,
+        size=LABEL_SIZE,
     )
-    ax.set_title(title, size=title_size)
+    ax.set_title(title, size=TITLE_SIZE)
 
     if base_path is not None:
         fname = os.path.join(
             base_path,
-            surfacemap_sci_path,
-            f"{deployment}_{var}_map_0-10.png",
+            SURFACEMAP_SCI_PATH,
+            f"{deployment_name}_{var}_map_0-10.png",
         )
         save_plot(fig, fname)
 
@@ -1945,7 +1920,7 @@ def plot_qc_summary(
         "v",
     }
 
-    deployment_name = ds_qc.attrs.get("deployment_name", "unknown")
+    # deployment_name = ds_qc.attrs.get("deployment_name", "unknown")
     _log.info(f"Making QC summary plot for dataset {ds_qc.attrs['deployment_name']}")
 
     # IDENTIFY VARIABLES FOR SUMMARY
@@ -1995,13 +1970,13 @@ def plot_qc_summary(
     bottom = np.zeros(len(summary_df))
 
     # PLOT STACKED BAR SEGMENTS
-    for flag in QC_FLAG_NAMES:
+    for flag, col in QC_FLAG_NAMES.items():
         heights = summary_df[flag]
         ax.bar(
             summary_df["variable"],
             heights,
             bottom=bottom,
-            color=QC_FLAG_NAMES[flag],
+            color=col,
             width=0.7,
             label=flag,
         )
@@ -2198,14 +2173,14 @@ def plot_qc_timeseries(
                 ax.scatter(
                     time[mask],
                     depth[mask],
-                    s=18,
+                    s=3,
                     color=QC_COLORS[flag],
                     edgecolors="none",
                 )
 
         ax.invert_yaxis()
-        ax.set_xlabel("Time")
-        ax.set_ylabel("Depth (m)")
+        ax.set_xlabel("Time", size=LABEL_SIZE)
+        ax.set_ylabel("Depth (m)", size=LABEL_SIZE)
 
         # BUILD FIGURE TITLE
         if deployment_name is None:
@@ -2220,8 +2195,7 @@ def plot_qc_timeseries(
         ax.set_title(title)
 
         # FORMAT X-AXIS AS MM/DD HH:MM
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d %H:%M"))
-
+        ax.xaxis.set_major_formatter(mdates.DateFormatter(XAXIS_FORMAT))
         fig.autofmt_xdate()
 
         # MAKE CUSTOM LEGEND
@@ -2251,3 +2225,145 @@ def plot_qc_timeseries(
             output_dir / f"{data_var}_qc_timeseries.png",
         )
         plt.close(fig)
+
+
+def combine_images_to_pdf(
+    image_paths: typing.Iterable[str | Path],
+    output_pdf_path: str | Path,
+) -> None:
+    """
+    Combine multiple image files into a single multi-page PDF document.
+
+    Parameters
+    ----------
+    image_paths : iterable of str or Path
+        Paths to the image files to combine.
+    output_pdf_path : str or Path
+        Destination path for the output PDF.
+    """
+    if not HAS_PIL:
+        _log.warning(
+            "Pillow (PIL) is not installed. Skipping combined PDF creation. "
+            "To enable this feature, install Pillow (`pip install Pillow`)."
+        )
+        return
+    
+    images: list[Image.Image] = [] # type: ignore
+    for img_path in image_paths:
+        try:
+            with Image.open(img_path) as img: # type: ignore
+                # Convert RGBA/palette images to RGB for PDF compatibility
+                images.append(img.convert("RGB"))
+        except Exception as e:  # noqa: BLE001
+            _log.warning(f"Could not open image '{img_path}' for PDF: {e}")
+
+    if not images:
+        _log.warning("No valid images found to compile into PDF.")
+        return
+
+    output_pdf_path = Path(output_pdf_path)
+    output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Save all images into a single PDF
+    images[0].save(
+        output_pdf_path,
+        save_all=True,
+        append_images=images[1:],
+    )
+    _log.info(f"Successfully created summary PDF: {output_pdf_path}")
+
+
+def sci_mean_profile_plot(
+    var: str,
+    ds: xr.Dataset,
+    base_path: str | None = None,
+    show: bool = False,
+):
+    """
+    Create a mean depth profile plot for a science variable by averaging
+    across the 'profile' dimension for each 5m depth bin.
+
+    Parameters
+    ----------
+    var : str
+        The name of the variable to plot.
+    ds : xarray.Dataset
+        Gridded science dataset with dimensions ('depth', 'profile') or ('depth', 'time').
+    base_path : str | None, default None
+        The 'base' of the plot path. If None, then the plot will not be saved.
+        Intended to be the 'plotdir' output of glider.get_path_glider.
+    show : bool, default False
+        Boolean indicating if the plots should be shown before being closed.
+
+    Returns
+    -------
+    matplotlib.figure.Figure or None
+        The generated figure object, or None if skipped.
+    """
+    if var in ["profile_index"]:
+        _log.info("Skipping %s because it is not relevant", var)
+        return None
+    if var not in list(ds.data_vars):
+        _log.info("Variable name %s not present in ds. Skipping plot", var)
+        return None
+    if "depth" not in ds.dims and "depth" not in ds.coords:
+        _log.warning("Dimension 'depth' not present in ds. Skipping mean profile plot.")
+        return None
+
+    # Identify profile dimension to average across
+    if "time" in ds[var].dims:
+        prof_dim = "time"
+    else:
+        _log.error("No time dimension found for variable %s", var)
+        raise ValueError(f"No time dimension found for variable {var}")
+
+    _log.info(f"Making mean profile plot for variable {var}")
+    deployment_name = utils.get_deployment_name(ds)
+    ds = ds.dropna(dim="depth", how="all")
+
+    if len(ds.depth) < 1:
+        _log.info("Variable %s has no valid depth levels. Skipping plot", var)
+        return None
+
+    da = _adj_var(ds, var)
+    if np.count_nonzero(~np.isnan(da.values)) == 0:
+        _log.info("Variable %s has no valid data. Skipping plot", var)
+        return None
+
+    # Average across profiles for each depth bin
+    mean_profile = da.mean(dim=prof_dim, skipna=True)
+
+    fig, ax = plt.subplots(figsize=(8, 10))
+
+    # Single mean profile curve
+    ax.plot(
+        mean_profile,
+        ds.depth,
+        color="#0072B2",
+        linewidth=2.0,
+    )
+
+    if ds.depth.min() >= 0:
+        ax.invert_yaxis()
+
+    ax.set_xlabel(_adj_var_label(ds, var), size=LABEL_SIZE)
+    ax.set_ylabel("Depth [m]", size=LABEL_SIZE)
+    ax.set_title(
+        f"Deployment {deployment_name} - Mean {var} Profile",
+        size=TITLE_SIZE,
+    )
+    ax.grid(True)
+
+    if base_path is not None:
+        fname = os.path.join(
+            base_path,
+            MEANPROFILE_PATH,
+            f"{deployment_name}_{var}_meanProfile.png",
+        )
+        save_plot(fig, fname)
+
+    if show:
+        plt.show()
+    plt.close(fig)
+
+    return fig

@@ -1,157 +1,122 @@
-import json
-from pathlib import Path
+"""Extract deployment JSON and image JSONL metadata using shared YAML settings.
+
+Reads images in the imagery bucket at {year}/{deployment}/images/. Writes
+metadata beneath {year}/{deployment}/ in the metadata bucket. Logs go to
+stderr, not the logs bucket. --dry-run prints paths without mounting buckets.
+Existing outputs require --overwrite. Extraction is staged locally before
+publication; failed publication may leave partial outputs requiring inspection.
+"""
+
 from concurrent.futures import ProcessPoolExecutor
-from tqdm import tqdm
+import json
 import logging
-import os
-from subprocess import run
-from esdglider import gcp, imagery, paths, utils # type: ignore
+from pathlib import Path
+import tempfile
 
-deployment_name = "amlr03-20231128"
-run_pipeline_bool = True
+from esdglider import imagery_cli
 
-home = Path.home()
-mnt_path = home / "gcs-mnt"
+logger = logging.getLogger(__name__)
 
-imagery_in_bucket_name = "swfscesd-glider-imagery-data-in"
-imagery_meta_bucket_name = "swfscesd-glider-imagery-metadata"
 
-imagery_in_path = mnt_path / imagery_in_bucket_name
-imagery_meta_path = mnt_path / imagery_meta_bucket_name
+def run_pipeline(
+    files: list[Path],
+    deployment_name: str,
+    depl_meta_file: Path,
+    img_meta_file: Path,
+    num_cores: int | None = None,
+    *,
+    overwrite: bool = False,
+) -> None:
+    """Extract metadata locally, then publish the two completed files.
 
-# num_cores = os.cpu_count()  # Uses all available cores
-# INPUT_DIR = Path("./images")
-    
+    Args:
+        files: Nonempty ordered image paths.
+        deployment_name: Deployment identifier.
+        depl_meta_file: Deployment JSON destination.
+        img_meta_file: Image JSONL destination.
+        num_cores: Positive worker count, or None for the executor default.
+        overwrite: Whether existing outputs may be replaced.
 
-def run_pipeline(files, deployment_name, depl_meta_file, img_meta_file, num_cores=None):
+    Raises:
+        ValueError: If images or the worker count are invalid.
+        OSError: If reading, staging, or publication fails.
+        FileExistsError: If an output exists without overwrite permission.
     """
-    Runs pipeline to generate the deployment-level and image-specific
-    metadata files. 
+    if not files:
+        raise ValueError("No image files found.")
+    if num_cores is not None and (type(num_cores) is not int or num_cores < 1):
+        raise ValueError("num_cores must be a positive integer.")
+    imagery_cli.check_outputs(
+        [depl_meta_file, img_meta_file], overwrite=overwrite,
+    )
+    from esdglider import imagery
 
-    This function was written by Gemini, and adapted by Sam Woodman
+    with tempfile.TemporaryDirectory(prefix="image-metadata-") as directory:
+        deployment_output = Path(directory) / "deployment.json"
+        image_output = Path(directory) / "images.jsonl"
+        metadata = imagery.extract_deployment_metadata(
+            files[0], deployment_name,
+        )
+        with deployment_output.open("w") as stream:
+            json.dump(metadata, stream, indent=4)
+        with image_output.open("w", encoding="utf-8") as stream:
+            with ProcessPoolExecutor(max_workers=num_cores) as executor:
+                for result in executor.map(
+                    imagery.extract_image_metadata, files,
+                ):
+                    stream.write(json.dumps(result) + "\n")
+        imagery_cli.publish_file(
+            deployment_output, depl_meta_file, overwrite=overwrite,
+        )
+        imagery_cli.publish_file(
+            image_output, img_meta_file, overwrite=overwrite,
+        )
 
-    Parameters
-    ----------
-    files : list
-        list of image file paths
-    deployment_name : str
-        name of the deployment
-    depl_meta_file : str
-        Path object of the deployment-level metadata file
-    img_meta_file : str
-        Path object of the image-level metadata file    
-    num_cores : int | None
-        Number of cores to use for extracing image datetime from metadata
-        If None, uses all available cores (i.e., os.cpu_count())
 
-    Returns
-    -------
-    Nothing
+def main(argv: list[str] | None = None) -> None:
+    """Parse CLI arguments and run metadata extraction.
+
+    Args:
+        argv: Optional arguments; defaults to the process command line.
+
+    Raises:
+        ValueError: If configuration or discovered input files are invalid.
+        OSError: If configuration, mounts, or metadata cannot be accessed.
     """
-
-    if num_cores is None:
-        num_cores = os.cpu_count()
-
-    if depl_meta_file.is_file():
-        logging.error(f"depl_meta_file file ({depl_meta_file}) already exists")
-        return  
-
-    if img_meta_file.is_file():
-        logging.error(f"img_meta_file file ({img_meta_file}) already exists")
+    parser = imagery_cli.create_parser("metadata", __doc__)
+    args = parser.parse_args(argv)
+    config = imagery_cli.load_config(args)
+    imagery_cli.configure_logging()
+    image_paths = config.image_paths()
+    if args.dry_run:
+        print(json.dumps({
+            key: str(image_paths[key])
+            for key in ("imagedir", "deplmetapath", "imgmetapath")
+        }, indent=2))
         return
+    imagery_cli.mount_bucket(config, config.imagery_bucket, read_only=True)
+    imagery_cli.mount_bucket(config, config.metadata_bucket, read_only=False)
+    from esdglider import utils
 
-    # Generate Manifest (from first valid image)
-    depl_metadata = imagery.extract_deployment_metadata(files[0], deployment_name)
-    logging.info("Writing deployment-level metadata to %s", depl_meta_file)
-    depl_meta_file.parent.mkdir(parents=True, exist_ok=True)
-    with depl_meta_file.open("w") as f:
-        json.dump(depl_metadata, f, indent=4)
-
-    # Generate Index via Multiprocessing
-    logging.info("Extracting file-level metadata, and writing to %s", img_meta_file)
-    img_meta_file.parent.mkdir(parents=True, exist_ok=True)
-    logging.info("Using %s cores", num_cores)
-    with img_meta_file.open("a", encoding="utf-8") as f:
-        with ProcessPoolExecutor(max_workers=num_cores) as executor:
-            for result in tqdm(executor.map(imagery.extract_image_metadata, files), total=len(files)):
-                f.write(json.dumps(result) + "\n")
+    files = sorted(
+        path for path in Path(image_paths["imagedir"]).rglob("*")
+        if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png"}
+    )
+    if not files:
+        raise ValueError(f"No images found in {image_paths['imagedir']}.")
+    for path in files:
+        if "checkpoint" in str(path):
+            logger.warning(
+                "Questionable image path containing checkpoint: %s", path,
+            )
+    utils.check_string_length([path.name for path in files])
+    logger.info("Extracting metadata for %d images", len(files))
+    run_pipeline(
+        files, config.deployment_name,
+        Path(image_paths["deplmetapath"]), Path(image_paths["imgmetapath"]),
+        config.num_cores, overwrite=args.overwrite,
+    )
 
 
 if __name__ == "__main__":
-    logging.basicConfig(
-        format="%(module)s:%(levelname)s:%(message)s",
-        level=logging.INFO,
-    )
-
-    ### Mount bucket, and get paths
-    gcp.gcs_mount_bucket(imagery_in_bucket_name, imagery_in_path, ro=True)
-    # gcp.gcs_mount_bucket(imagery_meta_bucket_name, imagery_meta_path, ro=False)
-
-    img_paths = paths.get_path_imagery(
-        deployment_name=deployment_name, 
-        imagery_in_path=imagery_in_path, 
-        imagery_meta_path=imagery_meta_bucket_name, 
-        data_out_path="", 
-    )
-    
-    # depl_file = img_paths / f"{deployment_name}-deployment-metadata.json"
-    # index_file = imagery_meta_path / f"{deployment_name}-image-metadata.jsonl"
-    # depl_meta_file = img_paths["deplmetapath"]
-    # img_meta_file = img_paths["imgmetapath"]
-
-    ### Generate file list
-    # Supports both cases and png extensions
-    extensions = {'.jpg', '.jpeg', '.png'}
-    
-    # Gather all files that match the extension set
-    logging.info("Getting all file paths")
-    files = [
-        p for p in Path(img_paths["imagedir"]).rglob('*') 
-        if p.suffix.lower() in extensions
-    ]
-    if not files:
-        logging.error("No files")
-    else:
-        logging.info("There are %s files", len(files))
-
-        # Check method 1 - substring
-        logging.info("Checking for any questionable paths via substring check")
-        sub_check = 'checkpoint'
-        file_check = [i for i in files if sub_check in str(i)]
-        if file_check:
-            logging.warning(f"The substring '{sub_check}' is in the following paths:")
-            for f in file_check:
-                logging.warning("path: %s", f)
-
-        # Check method 2 - length
-        logging.info("Checking for any questionable paths via length check")
-        utils.check_string_length([str(i.name) for i in files])
-
-        tmp_folder = home / "tmp-meta" / deployment_name
-        depl_meta_file = (tmp_folder / Path(img_paths["deplmetapath"]).name)
-        img_meta_file = (tmp_folder / Path(img_paths["imgmetapath"]).name)
-
-        if run_pipeline_bool:
-            run_pipeline(
-                files=files, 
-                deployment_name=deployment_name, 
-                depl_meta_file=depl_meta_file, 
-                img_meta_file=img_meta_file, 
-                # depl_meta_file=Path(img_paths["deplmetapath"]), 
-                # img_meta_file=Path(img_paths["imgmetapath"]), 
-                num_cores=os.cpu_count()
-            )
-
-            # print(f"gcloud storage mv {str(depl_meta_file)} gs://{img_paths["deplmetapath"]}")
-            # print(f"gcloud storage mv {str(img_meta_file)} gs://{img_paths["imgmetapath"]}")
-
-            # run(f"gcloud storage mv {str(depl_meta_file)} gs://{img_paths["deplmetapath"]}")
-            # run(f"gcloud storage mv {str(img_meta_file)} gs://{img_paths["imgmetapath"]}")
-
-            meta_dir = home / "tmp-meta" / deployment_name
-            cmd_str = f"gcloud storage mv {meta_dir} gs://{imagery_meta_bucket_name}/{utils.year_path(deployment_name)}/"
-            logging.info(f"Running command: {cmd_str}")
-            run(cmd_str, shell = True)
-
-            meta_dir.rmdir()
-        
+    main()

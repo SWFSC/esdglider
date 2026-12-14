@@ -4,15 +4,178 @@ Functions for interacting with GCP (Fail-Fast Architecture)
 
 import logging
 import os
-from pathlib import Path
-import subprocess
 import shutil
+import subprocess
 from functools import wraps
+from pathlib import Path, PurePosixPath
 
+import google.auth
 import google_crc32c
-from google.cloud import secretmanager
+from google.cloud import secretmanager, storage
+
+from esdglider import defaults
 
 _log = logging.getLogger(__name__)
+
+
+def resolve_project_id(project_id: str | None = None) -> str:
+    """
+    Resolve the GCP project ID following a priority cascade:
+    1. Explicit function argument
+    2. Environment variables ('GOOGLE_CLOUD_PROJECT', 'GCP_PROJECT_ID')
+    3. Google Application Default Credentials (ADC)
+    4. Package default constant from defaults.py
+
+    Parameters
+    ----------
+    project_id : str | None, optional
+        Explicitly passed project ID.
+
+    Returns
+    -------
+    str
+        The resolved GCP project ID.
+    """
+    if project_id:
+        return project_id
+
+    # 1. Check standard environment variables
+    env_project = os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCP_PROJECT_ID")
+    if env_project:
+        return env_project
+
+    # 2. Auto-discover from ADC / metadata server
+    try:
+        _, adc_project = google.auth.default()
+        if adc_project:
+            return adc_project
+    except Exception:  # noqa: BLE001, S110
+        # Pass silently if running offline or in an unauthenticated test environment
+        pass
+
+    # 3. Fall back to package constant
+    return defaults.GCP_PROJECT_ID
+
+
+def access_secret_version(
+    secret_id: str,
+    project_id: str | None = None,
+    version_id: str = "latest",
+) -> str:
+    """
+    Access a decrypted payload from Google Cloud Secret Manager.
+
+    Parameters
+    ----------
+    secret_id : str
+        The name or ID of the secret to retrieve.
+    project_id : str | None, optional
+        The GCP project ID. Defaults to esdglider.defaults.GCP_PROJECT_ID.
+    version_id : str, optional
+        The secret version number or alias (default is "latest").
+
+    Returns
+    -------
+    str
+        The decrypted secret payload decoded as a UTF-8 string.
+
+    Raises
+    ------
+    ValueError
+        If the payload fails CRC32c integrity verification.
+    """
+    project_id = resolve_project_id(project_id)
+
+    # Initialized only when called; safe for machines without GCP credentials
+    client = secretmanager.SecretManagerServiceClient()
+    resource_name = (
+        f"projects/{project_id}/secrets/{secret_id}/versions/{version_id}"
+    )
+
+    _log.debug("Accessing Secret Manager payload: %s", resource_name)
+    response = client.access_secret_version(request={"name": resource_name})
+
+    if response.payload.data_crc32c is not None:
+        crc32c = google_crc32c.Checksum()
+        crc32c.update(response.payload.data)
+        if response.payload.data_crc32c != int(crc32c.hexdigest(), 16):
+            msg = f"Data corruption detected while retrieving secret: {secret_id}"
+            _log.critical(msg)
+            raise ValueError(msg)
+
+    return response.payload.data.decode("UTF-8")
+
+
+def sync_directory_to_gcs(
+    local_dir: Path,
+    bucket_name: str,
+    gcs_prefix: str,
+    delete: bool = True,
+):
+    """
+    Uploads files from a local directory to a GCS bucket using native Python SDK.
+    Only uploads files if they do not already exist at the destination prefix.
+    If specified, will sync directories, 
+    i.e., delete files in the GCS bucket that do not exist locally.
+    
+    Parameters
+    ----------
+    local_dir : Path
+        Local directory source to sync from.
+    bucket_name : str
+        Target GCS bucket name.
+    gcs_prefix : str
+        Target object prefix inside the GCS bucket.
+    delete : bool, optional
+        If True, deletes objects under the GCS prefix that do not exist in local_dir.
+        Defaults to True.
+
+    Returns
+    -------
+    None
+    """
+    storage_client = storage.Client()
+    bucket = storage_client.bucket(bucket_name)
+
+    _log.info(
+        "Synchronizing local directory '%s' to GCS bucket '%s', "
+        + "with prefix '%s', and with delete as '%s'",
+        local_dir,
+        bucket_name,
+        gcs_prefix,
+        delete,
+    )
+
+    prefix_str = PurePosixPath(gcs_prefix).as_posix() if gcs_prefix else ""
+    list_prefix = f"{prefix_str}/" if prefix_str and not prefix_str.endswith("/") else prefix_str
+
+    # Fetch existing blobs once to avoid making an API call per local file
+    _log.debug(f"Fetching existing GCS objects under gs://{bucket_name}/{list_prefix}")
+    existing_blobs = {blob.name: blob for blob in bucket.list_blobs(prefix=list_prefix)}
+
+    local_blob_names = set()
+
+    # Iterate through local files
+    for file_path in local_dir.rglob("*"):
+        if file_path.is_file():
+            relative_path = file_path.relative_to(local_dir)
+            blob_name = (PurePosixPath(prefix_str) / relative_path.as_posix()).as_posix()
+            local_blob_names.add(blob_name)
+
+            # Check if file already exists in GCS destination
+            if blob_name in existing_blobs:
+                _log.debug(f"Skipping {file_path.name}; gs://{bucket_name}/{blob_name} already exists.")
+            else:
+                blob = bucket.blob(blob_name)
+                _log.info(f"Uploading {file_path} to gs://{bucket_name}/{blob_name}")
+                blob.upload_from_filename(file_path)
+
+    # Delete unmatched destination objects if delete=True
+    if delete:
+        for blob_name, blob in existing_blobs.items():
+            if blob_name not in local_blob_names:
+                _log.info(f"Deleting unmatched GCS blob: gs://{bucket_name}/{blob_name}")
+                blob.delete()
 
 
 def log_and_raise_shell_errors(command_name: str):
@@ -66,51 +229,6 @@ def check_gcsfuse_installed() -> None:
         raise FileNotFoundError(msg)
 
 
-def access_secret_version(project_id: str, secret_id: str, version_id: str = "latest") -> str:
-    """
-    Access the payload for the given secret version if one exists.
-    
-    Verifies payload data integrity via a CRC32c checksum verification
-    step before returning the decoded string.
-
-    Parameters
-    ----------
-    project_id : str
-        The GCP project ID or project number (e.g., 'amlr-gliders-dev').
-    secret_id : str
-        The name/ID of the secret to retrieve from Secret Manager.
-    version_id : str, optional
-        The specific version number as a string (e.g., "5") or an alias.
-        Defaults to "latest".
-
-    Returns
-    -------
-    str
-        The decrypted secret payload material decoded as a UTF-8 string.
-
-    Raises
-    ------
-    ValueError
-        If data corruption is detected via an invalid CRC32c checksum.
-    """
-    client = secretmanager.SecretManagerServiceClient()
-    name = f"projects/{project_id}/secrets/{secret_id}/versions/{version_id}"
-    response = client.access_secret_version(request={"name": name})
-
-    # Verify payload checksum
-    crc32c = google_crc32c.Checksum()
-    crc32c.update(response.payload.data)
-    if response.payload.data_crc32c != int(crc32c.hexdigest(), 16):
-        msg = f"Data corruption detected while retrieving secret: {secret_id}"
-        _log.critical(msg)
-        raise ValueError(msg)
-
-    return response.payload.data.decode("UTF-8")
-
-
-# ---------------------------------------
-# GCS bucket mount management
-
 @log_and_raise_shell_errors(command_name="fusermount")
 def gcs_unmount_bucket(mountpoint: str) -> None:
     """
@@ -134,12 +252,29 @@ def gcs_unmount_bucket(mountpoint: str) -> None:
     """
     mountpoint = str(mountpoint)
     cmd = ["fusermount", "-u", mountpoint]
-    _log.info(f"Executing: {' '.join(cmd)}")
+    _log.debug(f"Executing: {' '.join(cmd)}")
     
     result = subprocess.run(cmd, capture_output=True, text=True, check=True)
     if result.stdout:
         _log.debug(f"fusermount stdout:\n{result.stdout.strip()}")
-    _log.info(f"Successfully unmounted {mountpoint}")
+    _log.debug(f"Successfully unmounted {mountpoint}")
+
+def gcs_mount_bucket_check(bucket: str, mountpoint: str | Path, ro: bool = False) -> None:
+    """
+    Light wrapper around the gcs_mount_bucket function.
+    Checks for files and directories in mountpoint, 
+    and exits quietly if the mountpoint is not empty.
+    This is a convenience function for esdglider notebooks, 
+    which might be being run while a processing script is also running, 
+    and thus remounting is undesirable.
+    """ 
+
+    mountpoint = str(mountpoint)
+    if os.path.exists(mountpoint) and os.listdir(mountpoint):
+        _log.info("Mountpoint '%s' is not empty; skipping mount.", mountpoint)
+        return
+    
+    gcs_mount_bucket(bucket, mountpoint, ro=ro)
 
 
 def gcs_mount_bucket(bucket: str, mountpoint: str | Path, ro: bool = False) -> None:
@@ -189,7 +324,7 @@ def gcs_mount_bucket(bucket: str, mountpoint: str | Path, ro: bool = False) -> N
         raise FileNotFoundError(msg)
         
     if os.listdir(mountpoint):
-        _log.info(f"Mountpoint '{mountpoint}' is not empty; attempting pre-unmount clean")
+        _log.debug(f"Mountpoint '{mountpoint}' is not empty; attempting pre-unmount clean")
         try:
             gcs_unmount_bucket(mountpoint)
         except subprocess.CalledProcessError:
@@ -206,7 +341,7 @@ def gcs_mount_bucket(bucket: str, mountpoint: str | Path, ro: bool = False) -> N
         if ro:
             cmd[2:2] = ["-o", "ro"]
 
-        _log.info(f"Executing: {' '.join(cmd)}")
+        _log.debug(f"Executing: {' '.join(cmd)}")
         result = subprocess.run(cmd, capture_output=True, text=True, check=True)
         
         if result.stdout:

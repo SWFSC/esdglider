@@ -1,21 +1,18 @@
+import ast
 import collections
 import logging
 import os
 import shutil
-import pyglider.ncprocess as pgncprocess
-from datetime import datetime, timezone, date
+import statistics
+from datetime import UTC, date, datetime
 from pathlib import Path
 
-import ast
 import gsw
 import numpy as np
 import pandas as pd
-import pytz
-import statistics
 import xarray as xr
 import yaml
-import netCDF4
-import tempfile
+from dateutil.parser import isoparse
 
 _log = logging.getLogger(__name__)
 
@@ -25,35 +22,35 @@ Utilities, mostly specific to ESD needs and ways of processing
 """
 
 # Logistical utilities ########################################################
-def _get_deployment_netcdfvars(deploymentyaml):
-    """
-    Loop through deploymentyaml files, and concatenate all netcdf vars
-    from the various deployment YAML files.
-    Allows for yaml files with only netcdf variables, 
-    for raw and engineering datasets.
+# def _get_deployment_netcdfvars(deploymentyaml):
+#     """
+#     Loop through deploymentyaml files, and concatenate all netcdf vars
+#     from the various deployment YAML files.
+#     Allows for yaml files with only netcdf variables, 
+#     for raw and engineering datasets.
 
-    Parameters
-    ----------
-    deploymentyaml : str or list of str
-        Path(s) to the deployment YAML file(s).
+#     Parameters
+#     ----------
+#     deploymentyaml : str or list of str
+#         Path(s) to the deployment YAML file(s).
 
-    Returns
-    -------
-    dict
-        A dictionary containing the concatenated NetCDF variables from the deployment YAML files.
-    """
-    ncvar = {}
-    if isinstance(deploymentyaml, str):
-        deploymentyaml = [deploymentyaml]
-    for nn, d in enumerate(deploymentyaml):
-        with open(d) as fin:
-            deployment_ = yaml.safe_load(fin)
-            if "netcdf_variables" in deployment_.keys():
-                for key, value in deployment_["netcdf_variables"].items():
-                    if key not in ncvar:
-                        ncvar[key] = value
+#     Returns
+#     -------
+#     dict
+#         A dictionary containing the concatenated NetCDF variables from the deployment YAML files.
+#     """
+#     ncvar = {}
+#     if isinstance(deploymentyaml, str):
+#         deploymentyaml = [deploymentyaml]
+#     for nn, d in enumerate(deploymentyaml):
+#         with open(d) as fin:
+#             deployment_ = yaml.safe_load(fin)
+#             if "netcdf_variables" in deployment_:
+#                 for key, value in deployment_["netcdf_variables"].items():
+#                     if key not in ncvar:
+#                         ncvar[key] = value
 
-    return ncvar
+#     return ncvar
 
 
 def get_var_by_source(ds, sensor_name):
@@ -94,11 +91,12 @@ def drop_bogus_times(
     See the function 'drop_bogus' for a description of arguments
     """
     _log.info("Dropping bogus times")
+    min_dt_dt = parse_iso8601(min_dt)
 
     # For out of range or nan time/lat/lon, drop rows
     num_orig = len(ds.time)
     num_orig_nan = np.count_nonzero(np.isnan(ds.time.values))
-    ds = ds.where(ds.time >= np.datetime64(min_dt), drop=True)
+    ds = ds.where(ds.time >= np.datetime64(min_dt_dt), drop=True)
     if (num_orig - len(ds.time)) > 0:
         _log.info(
             "Dropped %s times that were either nan (n=%s) or before '%s'",
@@ -133,14 +131,13 @@ def drop_bogus(
               If not specified, then times before 1970-01-01
             - after the current time (if max_drop is True)
         - dropping rows with bogus lat/lon values (out of range or nan)
-        - changing out of range science variable values to np.nan
+        - changing nonsensical science variable values to np.nan
 
     ds: `xarray.Dataset`
         processed glider data
     min_dt: str; default="1970-01-01"
         String representing the minimum datetime to keep.
-        Passed to np.datetime64 to be used to filter.
-        For instance, '2017-01-01', or '2020-03-06 12:00:00'.
+        Must be in ISO 8601 format, e.g., 'YYYY-MM-DD' or 'YYYY-MM-DDTHH:MM:SS'.
     max_drop: bool; default=False
         If True, drop times that are after the current UTC time.
 
@@ -165,7 +162,7 @@ def drop_bogus(
     )
     ds = ds.where(ll_good, drop=True)
     if (num_orig - len(ds.time)) > 0:
-        _log.info(
+        _log.warning(
             "Dropped %s nan or out of range lat/lons",
             num_orig - len(ds.time),
         )
@@ -188,7 +185,7 @@ def drop_bogus(
     for var, value in drop_values.items():
         if var not in list(ds.keys()):
             _log.debug(
-                "%s not present in ds - skipping drop_values check",
+                "Var '%s' not present in ds - skipping drop_values check",
                 var,
             )
             continue
@@ -196,8 +193,8 @@ def drop_bogus(
         good = (ds[var] >= value[0]) & (ds[var] <= value[1])
         ds[var] = ds[var].where(good, drop=False)
         if num_orig - len(ds[var]) > 0:
-            _log.info(
-                "Changed %s %s values outside range [%s, %s] to nan",
+            _log.warning(
+                "Changed %d '%s' values outside range [%d, %d] to nan",
                 num_orig - len(ds[var]),
                 var,
                 value[0],
@@ -207,26 +204,25 @@ def drop_bogus(
     return ds
 
 
-def get_file_id_esd(ds) -> str:
-    """
-    ESD's version of pyglider.utils.get_file_id
-    This version does not require the glider_serial
-    Make a file id for a Dataset: Id = *glider_name* + "YYYYMMDDTHHMM"
-    """
+# def get_file_id_esd(ds) -> str:
+#     """
+#     ESD's version of pyglider.utils.get_file_id
+#     This version does not require the glider_serial
+#     Make a file id for a Dataset: Id = *glider_name* + "YYYYMMDDTHHMM"
+#     """
 
-    _log.debug(ds.time)
-    if ds.time.dtype != "datetime64[ns]":
-        dt = ds.time.values[0].astype("timedelta64[s]") + np.datetime64("1970-01-01")
-    else:
-        dt = ds.time.values[0].astype("datetime64[s]")
-    _log.debug("dt %s", dt)
-    id = (
-        ds.attrs["glider_name"]
-        # + ds.attrs['glider_serial']
-        + "-"
-        + dt.item().strftime("%Y%m%dT%H%M")
-    )
-    return id
+#     _log.debug(ds.time)
+#     if ds.time.dtype != "datetime64[ns]":
+#         dt = ds.time.values[0].astype("timedelta64[s]") + np.datetime64("1970-01-01")
+#     else:
+#         dt = ds.time.values[0].astype("datetime64[s]")
+#     _log.debug("dt %s", dt)
+#     id = (
+#         ds.attrs["glider_name"]
+#         + "-"
+#         + dt.item().strftime("%Y%m%dT%H%M")
+#     )
+#     return id
 
 
 def read_deploymentyaml(deploymentyaml: str):
@@ -251,7 +247,7 @@ def dataframe_col_reorder(df: pd.DataFrame, new_start):
     Returns df, with reordered columns
     """
     cols_orig = df.columns
-    if not all([i in cols_orig for i in new_start]):
+    if not all(i in cols_orig for i in new_start):
         _log.error("new_start %s", new_start)
         _log.error("df.columns %s", cols_orig)
         raise ValueError("All values of new_start must be in df.columns")
@@ -282,7 +278,7 @@ def data_var_reorder(ds, new_start):
     """
 
     ds_vars_orig = list(ds.data_vars)
-    if not all([i in ds_vars_orig for i in new_start]):
+    if not all(i in ds_vars_orig for i in new_start):
         _log.error("new_start %s", new_start)
         _log.error("ds.data_vars %s", ds_vars_orig)
         raise ValueError("All values of new_start must be in ds.data_vars")
@@ -311,10 +307,81 @@ def datetime_now_utc(format="%Y-%m-%dT%H:%M:%SZ"):
     Returns a string with the current date/time, in UTC,
         controlled by 'format' input
     """
-    return datetime.now(timezone.utc).strftime(format)
+    return datetime.now(UTC).strftime(format)
 
 
-def split_deployment(deployment_name):
+def parse_iso8601(dstring: str | datetime) -> datetime | None:
+    """
+    Parse a string as an ISO 8601 date.
+    # Examples:
+    dt1 = parse_iso8601("20210616T143025")      # Returns datetime.datetime(2021, 6, 16, 14, 30, 25)
+    dt2 = parse_iso8601("2021-06-16T14:30:25")  # Returns datetime.datetime(2021, 6, 16, 14, 30, 25)
+    dt3 = parse_iso8601("June 16, 2021")        # Returns None
+
+    Parameters
+    ----------
+    dstring : str | datetime
+        The date string object to parse. 
+        If already a datetime, object is simply returned
+
+    Returns
+    -------
+    datetime | None
+        A datetime object if parsing is successful, None otherwise.
+    """
+    if isinstance(dstring, datetime):
+        _log.debug("Input is already a datetime object: %s", dstring)
+        return dstring
+
+    try:
+        return isoparse(dstring)
+    except (ValueError, TypeError):
+        return None
+
+
+def sort_attrs(ds):
+    """
+    Sort the attributes of a dataset in alphabetical order.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        The dataset whose attributes are to be sorted.
+
+    Returns
+    -------
+    xarray.Dataset
+        The dataset with sorted attributes.
+    """
+    ds.attrs = collections.OrderedDict(sorted(ds.attrs.items()))
+    return ds
+
+
+# def is_iso8601(dstring: str) -> bool:
+#     """
+#     Check if a string is in ISO 8601 date format.
+#     # print(is_iso8601("20210616T143025"))      # True (Basic format)
+#     # print(is_iso8601("2021-06-16T14:30:25"))  # True (Extended format)
+#     # print(is_iso8601("June 16, 2021"))        # False
+
+#     Parameters
+#     ----------
+#     dstring : str
+#         The date string to check.
+
+#     Returns
+#     -------
+#     bool
+#         True if the string is in ISO 8601 format, False otherwise.
+#     """
+#     try:
+#         isoparse(dstring)
+#         return True
+#     except (ValueError, TypeError):
+#         return False
+
+
+def _split_deployment(deployment_name):
     """
     Split the deployment string into glider name, and date deployed
     Splits by "-"
@@ -332,9 +399,20 @@ def split_deployment(deployment_name):
     return deployment_split
 
 
-def year_path(deployment_name):
+def get_glider_name(deployment_name):
     """
-    From the glider project and deployment name (both strings),
+    Get the glider name from the deployment name.
+    Assumes the deployment name is in the format 'glidername-YYYYMMDD'.
+    Returns the glider name as a string.
+    """
+    deployment_split = _split_deployment(deployment_name)
+    glider_name = deployment_split[0]
+    return glider_name
+
+
+def get_path_year(deployment_name):
+    """
+    From the deployment name (both strings),
     generate and return the year string to use in file paths
     for ESD glider deployments
 
@@ -344,7 +422,7 @@ def year_path(deployment_name):
     and ringo-20190101 would return 2019
     """
 
-    deployment_split = split_deployment(deployment_name)
+    deployment_split = _split_deployment(deployment_name)
     deployment_date = deployment_split[1]
     year = deployment_date[0:4]
 
@@ -356,6 +434,60 @@ def year_path(deployment_name):
     #         year = f"{int(year) + 1}"
 
     return year
+
+def get_deployment_date(deployment_name: str):
+    """
+    From the deployment name (both strings),
+    generate and return the deployment date as a datetime object
+    for ESD glider deployments
+
+    For example, ringo-20181231 wopould return 31 Dec 2018 as a datetime object
+    """
+
+    deployment_split = _split_deployment(deployment_name)
+    deployment_date = deployment_split[1]
+
+
+    return  datetime.strptime(deployment_date, "%Y%m%d").date()
+
+
+def get_deployment_name(ds: xr.Dataset) -> str:
+    """
+    Extract and validate the deployment name from an xarray Dataset.
+
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        Glider dataset containing the global 'deployment_name' attribute.
+
+    Returns
+    -------
+    str
+        The validated deployment name (e.g., 'amlr08-20220513').
+
+    Raises
+    ------
+    KeyError
+        If 'deployment_name' is missing from ds.attrs.
+    ValueError
+        If 'deployment_name' is empty or not a string.
+    """
+    if "deployment_name" not in ds.attrs:
+        _log.error("Dataset is missing required global attribute 'deployment_name'")
+        raise KeyError(
+            "Required global attribute 'deployment_name' not found in dataset. "
+            "Ensure deployment metadata has been assigned before calling this function."
+        )
+
+    deployment_name = ds.attrs["deployment_name"]
+
+    if not isinstance(deployment_name, str) or not deployment_name.strip():
+        _log.error("Invalid 'deployment_name' attribute value: %r", deployment_name)
+        raise ValueError(
+            f"Global attribute 'deployment_name' must be a non-empty string, got {deployment_name!r}"
+        )
+
+    return deployment_name.strip()
 
 
 # def _parse_deployment_info(delpoyment_info: dict):
@@ -372,7 +504,7 @@ def mkdir_pass(dir):
     Convenience wrapper to try to make a directory path,
     and pass if it already exists
     """
-    _log.debug(f"Trying to make directory {dir}")
+    _log.debug("Trying to make directory %s", dir)
     try:
         os.mkdir(dir)
     except FileExistsError:
@@ -384,7 +516,7 @@ def makedirs_pass(dir):
     Convenience wrapper to try to make a directory path,
     and pass if it already exists
     """
-    _log.debug(f"Trying to make directory {dir}")
+    _log.debug("Trying to make directory %s", dir)
     if not os.path.exists(dir):
         os.makedirs(dir)
 
@@ -395,8 +527,13 @@ def rmtree(dir, ignore_errors=False):
     Checks if directory exists before deleting
     """
     if os.path.isdir(dir):
-        _log.info(f"Removing the following directory and all files in it: {dir}")
+        _log.info(
+            "Removing the following directory and all files in it: %s", 
+            dir,
+        )
         shutil.rmtree(dir, ignore_errors=ignore_errors)
+    else:
+        _log.debug("No directory to remove at: %s", dir)
 
 
 def remove_file(file_path):
@@ -405,10 +542,10 @@ def remove_file(file_path):
     and to remove it if so
     """
     if os.path.exists(file_path):
-        _log.info(f"Removing file: {file_path}")
+        _log.info("Removing file: %s", file_path)
         os.remove(file_path)
     else:
-        _log.debug(f"No file to remove at: {file_path}")
+        _log.debug("No file to remove at: %s", file_path)
 
 
 def find_extensions(dir_path):  # ,  excluded = ['', '.txt', '.lnk']):
@@ -438,19 +575,80 @@ def line_prepender(filename, line):
         f.write(line.rstrip("\r\n") + "\n" + content)
 
 
-def calc_ts(ds):
+def count_binary_files(dir: str | Path, log_pre: str = ""):
+    """
+    Count the number of total, dcd, ecd, dbd, and ebd files 
+    in the given directory.
+
+    Parameters
+    ----------
+    dir (str | Path): The path to the (binary) directory.
+
+    log_pre (str, optional): A prefix for log messages. Defaults to "".
+
+    Returns
+    -------
+    tuple: A tuple containing the counts of: 
+    total files, dcd files, ecd files, dbd files, and ebd files.
+    """
+    dir = Path(dir)
+    total_files = len(os.listdir(dir))
+    _log.info("%s: There are %d total files in %s", log_pre, total_files, dir)
+
+    dcd_files = len(list(dir.glob("*.dcd")))
+    ecd_files = len(list(dir.glob("*.ecd")))
+    _log.info(
+        "%s: There are %d/%d dcd/ecd files",
+        log_pre,
+        dcd_files, 
+        ecd_files
+    )
+
+    dbd_files = len(list(dir.glob("*.dbd")))
+    ebd_files = len(list(dir.glob("*.ebd")))
+    _log.info(
+        "%sThere are %d/%d dbd/ebd files",
+        log_pre,
+        dbd_files, 
+        ebd_files
+    )
+
+    return total_files, dcd_files, ecd_files, dbd_files, ebd_files
+
+
+def calc_ts(
+    ds: xr.Dataset,         
+    salinity_var: str = "salinity",
+    temp_var: str = "potential_temperature",
+) -> tuple:
     """
     Calculate variables for temperature/salinity plots
     Code adapted from Jacob Partida
+    
+    Parameters
+    ----------
+    ds : xarray dataset
+        Timeseries glider science dataset.
+    var : str
+        The name of the variable to plot
+    salinity_var : str
+        The name of the salinity variable in the dataset
+    temp_var : str
+        The name of the temperature variable in the dataset
+
+    Returns
+    -------
+    tuple: A tuple containing the gridded salinity (Sg), 
+    temperature (Tg), and density (sigma) arrays.
     """
     s_lims = (
-        np.floor(np.min(ds.salinity) - 0.5),
-        np.ceil(np.max(ds.salinity) + 0.5),
+        np.floor(np.min(ds[salinity_var]) - 0.5),
+        np.ceil(np.max(ds[salinity_var]) + 0.5),
     )
 
     t_lims = (
-        np.floor(np.min(ds.potential_temperature) - 0.5),
-        np.ceil(np.max(ds.potential_temperature) + 0.5),
+        np.floor(np.min(ds[temp_var]) - 0.5),
+        np.ceil(np.max(ds[temp_var]) + 0.5),
     )
     # print(t_lims)
     S = np.arange(s_lims[0], s_lims[1] + 0.1, 0.1)
@@ -573,204 +771,28 @@ def check_string_length(x: list) -> list:
             )
         
     return diff_files
-    
 
 
-def get_utc_offset_integer(timezone_name, dt_object, is_dst=None):
+def get_date_start_end(ds: xr.Dataset) -> tuple[str, str]:
     """
-    Returns the integer UTC offset in hours for a given Olsen (IANA) timezone
-    and a specific datetime object.
-    Adapted from Gemini
+    Get the start and end dates of a deployment from an xarray dataset.
 
     Parameters
     ----------
-    timezone_name: str
-        The Olsen (IANA) time zone name (e.g., 'America/New_York').
-    dt_object : datetime.datetime
-        A datetime object representing the point in time for which to calculate the offset
-    is_dst : boolean | None (default None)
-        Passed to pytz's localize. 'None' allows pytz to determine DST
+    ds : xarray dataset
+        The dataset, required to have 'time' values.
+        The time values are expected to be sorted.
 
     Returns
     -------
-    int
-        The UTC offset, in hours as an integer, for the given timezone and date
+    tuple of str
+        The start (first) and end (last) dates in 'YYYY-MM-DD' format.
     """
+    dt = ds.time.values
+    start = np.datetime_as_string(dt[0], unit='D')
+    end = np.datetime_as_string(dt[-1], unit='D')
 
-    try:
-        tz = pytz.timezone(timezone_name)
-        localized_dt = tz.localize(dt_object, is_dst=is_dst)
-        offset_timedelta = localized_dt.utcoffset()
-        # Convert timedelta to total seconds and then to hours
-        offset_hours = int(offset_timedelta.total_seconds() / 3600)  # type: ignore
-        return offset_hours
-    except pytz.UnknownTimeZoneError:
-        print(f"Error: Unknown time zone '{timezone_name}'.")
-        return None
-    except Exception as e:
-        print(f"An error occurred: {e}")
-        return None
-
-
-def get_sunrise_sunset(time, lat, lon):
-    """
-    Heavily based on GliderTools.optics.sunset_sunrise.
-    The glidertools function calculates the local sunrise/sunset of the
-    glider location using the Skyfield package.
-    However, it does not account for the local time, and thus the
-    joined sunrise/sunset times are often not right for the given local day.
-    Would like to submit this as a PR to GliderTools, but have
-    not had the bandwidth.
-
-    Currently, this function groups the timestamps by local day,
-    and calculates the mean lat/lon. These are passed to the skyfield package
-    to calculate a single sunrise/sunset for each day, rather than calculating
-    sunrise/sunset for each individual point. Thus, this assumes the glider
-    doesn't travel far enough in one day to make the sunrise/sunset
-    meaningfully different for different points during that day.
-
-    If there is a 'polar' sunrise/sunset, i.e. the sun doesn't actually
-    rise or set as defined by skyfield,
-    then a nan is returned for sunrise/sunset for that day.
-
-    Specificly:
-    1) Calculates local timezone string for each image using timezonefinder,
-        lat, and lon. because of the grouping (described next), if there are
-        multiple timezones the most common is chosen
-    2) Groups the image timestamps by local day,
-        and calculates the mean lat/lon for each day.
-    3) For each day timestamp, which has a local time of 00:00:00:
-        - Calculate the UTC time.
-        - Use skyfield to calculate any sunrises/sunsets for the given lat/lon,
-        between the UTC time, and the UTC time + one day. This guarantees
-        there will be exactly one sunrise and one sunset in the given window.
-        If there is a 'polar' sunrise or sunset, return nan.
-        Add these values to the grouped data frame.
-    4) Left join the original data frame and the grouped data frame
-        (with sunrise/sunset times) by local day.
-    5) Return sunrise_local, sunset_local, time_local
-
-    Parameters
-    ----------
-    time: numpy.ndarray or pandas.Series
-        The date & time array in a numpy.datetime64 format, in UTC.
-        This parameter cannot have nans.
-    lat: numpy.ndarray or pandas.Series
-        The latitude of the glider position. This parameter cannot have nans.
-    lon: numpy.ndarray or pandas.Series
-        The longitude of the glider position. This parameter cannot have nans.
-
-    Returns
-    -------
-    All arrays are of the same length as input time, and of type datetime64[s]
-
-    sunrise: numpy.ndarray
-        An array of the sunrise times, in local time.
-    sunset: numpy.ndarray
-        An array of the sunset times, in local time.
-    local time: numpy.ndarray
-        An array of the calculated local times.
-    """
-
-    from skyfield import almanac, api
-    from timezonefinder import TimezoneFinder
-
-    ts = api.load.timescale()
-    eph = api.load("de421.bsp")
-    sun = eph["Sun"]
-
-    # Determine local timezones
-    _log.info("Calculating local timezone string")
-    tf = TimezoneFinder()
-    tz_all = np.array([tf.timezone_at(lat=i, lng=j) for i, j in zip(lat, lon)])
-
-    # Establish working dataframe, and convert times to local
-    df = pd.DataFrame.from_dict(
-        dict([("time", time), ("lat", lat), ("lon", lon)]),
-    )
-    df["time"] = df["time"].dt.tz_localize("UTC")
-
-    uq, counts = np.unique(tz_all, return_counts=True)
-    if uq.shape[0] == 1:
-        tz = uq[0]
-    else:
-        _log.warning("The points span multiple timezones. Using the most frequent tz")
-        _log.warning("unique %s ", uq)
-        _log.warning("counts %s ", counts)
-        tz = uq[np.argmax(counts)]
-    _log.info("Timezone '%s'", tz)
-
-    # Calculate a column for local day
-    df["time_local"] = df["time"].dt.tz_convert(tz.item())
-    df["day_local"] = (
-        df["time_local"].dt.tz_localize(None).values.astype("datetime64[D]") # type: ignore
-    ) 
-
-    # Group by local day
-    grp_avg = (
-        df.groupby(pd.Grouper(key="time_local", freq="D"))
-        .mean(numeric_only=False)
-        .reset_index(drop=False)
-    )
-    grp_avg["time_utc"] = grp_avg["time_local"].dt.tz_convert("UTC")
-
-    # Caluclate and save relevant sunrises and sunsets
-    sunrise_list = []
-    sunset_list = []
-    for n, row in grp_avg.iterrows():
-        _log.debug("n %s", n)
-        _log.debug("row %s", row)
-        observer = eph["Earth"] + api.wgs84.latlon(row["lat"], row["lon"])
-        date = row["time_utc"]
-
-        t0 = ts.utc(date.year, date.month, date.day, date.hour)
-        t1 = ts.utc(date.year, date.month, date.day + 1, date.hour)
-
-        tu, yu = almanac.find_risings(observer, sun, t0, t1)
-        td, yd = almanac.find_settings(observer, sun, t0, t1)
-
-        # Since the times span exactly 24hrs, we assume there will be exactly
-        # one each sunrise/sunset. But might as well check
-        if (len(tu) != 1) or (len(td) != 1):
-            _log.warning("An almanac output has a length of not one")
-            _log.warning("row %s", row)
-
-        # Sunrise
-        if yu:
-            su_local = pd.to_datetime(tu.utc_iso(" ")).tz_convert(tz)
-        else:
-            _log.debug("polar sunrise")
-            su_local = np.nan
-        sunrise_list.append(su_local)
-
-        # Sunset
-        if yd:
-            sd_local = pd.to_datetime(td.utc_iso(" ")).tz_convert(tz)
-        else:
-            _log.debug("polar sunset")
-            sd_local = np.nan
-        sunset_list.append(sd_local)
-
-    # Join local sunrise/sunset with data by local day
-    sunrise_local = np.array(sunrise_list).squeeze()
-    sunset_local = np.array(sunset_list).squeeze()
-    grp_avg["sunrise_local"] = sunrise_local
-    grp_avg["sunset_local"] = sunset_local
-    grp_avg_tojoin = grp_avg[["day_local", "sunrise_local", "sunset_local"]]
-
-    # Coerce to np.datetime64, while maintaining local timezone
-    df_out = pd.merge(df, grp_avg_tojoin, how="left", on="day_local")
-    sunrise_local = (
-        df_out["sunrise_local"].dt.tz_localize(None).to_numpy().astype("datetime64[s]")
-    )
-    sunset_local = (
-        df_out["sunset_local"].dt.tz_localize(None).to_numpy().astype("datetime64[s]")
-    )
-    time_local = (
-        df_out["time_local"].dt.tz_localize(None).to_numpy().astype("datetime64[s]")
-    )
-
-    return sunrise_local, sunset_local, time_local
+    return start, end
 
 
 def get_instrument_sn_date(ds: xr.Dataset, instrument_str: str) -> tuple:
@@ -1022,6 +1044,75 @@ def calc_flbbcd(
     return ds
 
 
+def check_par(ds: xr.Dataset, var: str = "par"):
+    """
+    Check the PAR (Photosynthetically Active Radiation) values in the dataset.
+    Checks:
+        - Are any values less than 0. 
+    Parameters
+    ----------
+    ds : xarray.Dataset
+        The Dataset containing the PAR variable.
+    var : str, optional
+        The name of the PAR variable in the dataset. Default is "par".
+
+    Returns
+    -------
+    None
+    """
+    if var not in ds.data_vars:
+        _log.debug("PAR variable '%s' not present in dataset", var)
+        return
+    else:
+        da = ds[var]
+        
+        par_nonnan = da.count()
+        _log.debug(
+            "In the science timeseries, PAR has %d non-NaN values", 
+            par_nonnan.item()
+        )
+
+        par_neg = (da < 0).sum()
+        if par_neg > 0:
+            _log.warning(
+                "In the science timeseries, PAR has %d negative values "
+                "out of %d non-NaN values (%.2f%%)",
+                par_neg.item(),
+                par_nonnan.item(),
+                (par_neg.item() / par_nonnan.item() * 100),
+            )
+
+
+# def correct_par(ds: xr.Dataset, var: str = "par"):
+#     """
+#     Correct the PAR (Photosynthetically Active Radiation) values in the dataset.
+#     Specifically, set any values between 0 and -1 to 0. 
+#     All other values, including nans, are left as-is.
+
+#     Parameters
+#     ----------
+#     ds : xarray.Dataset
+#         The Dataset containing the PAR variable.
+#     var : str, optional
+#         The name of the PAR variable in the dataset. Default is "par".
+
+#     Returns
+#     -------
+#     xarray.Dataset
+#         The corrected Dataset with values between 0 and -1 (inclusive) set to 0 for var.
+#     """
+#     da = ds[var]
+#     n = ((da >= -1) & (da < 0)).sum()
+
+#     ds[var] = xr.where((da >= -1) & (da < 0), 0, da, keep_attrs="no_conflicts")
+#     ds[var].attrs["comment"] = append_string(
+#         ds[var].attrs.get("comment", ""), 
+#         f"Changed {n.item()} PAR values between 0 and -1 (inclusive) to 0"
+#     )
+
+#     return ds
+
+
 def append_string(text, msg):
     """
     Append a message to a string, with a space in between if the string is not empty
@@ -1098,7 +1189,7 @@ def combine_datasets(nc_dir):
 
     # PROCESS EACH PROFILE FILE
     for nc_file in nc_files:
-        ds = xr.open_dataset(nc_file)
+        ds = xr.load_dataset(nc_file)
 
         # STORE THE PROFILE FILENAME FOR EACH OBSERVATION
         profile_name = nc_file.stem.replace("_qc", "")
@@ -1120,202 +1211,31 @@ def combine_datasets(nc_dir):
     return deployment_ds
 
 
-def update_ngdac_profile_attributes(
-    ds,
-    deployment,
-    trajectory,
-):
+def get_unique_file_sizes(directory_path: str) -> set[int]:
     """
-    Apply ESD-specific metadata updates to a pyglider NGDAC profile.
-
-    Updates the trajectory, platform, and instrument metadata and removes
-    instrument metadata stored as global attributes. Returns the updated
-    xarray Dataset without modifying the source NetCDF file in place.
+    Recursively scans a directory and returns a set of all unique file sizes in bytes.
 
     Parameters
     ----------
-    ds : xarray.Dataset
-        Profile dataset created by pyglider.
-
-    deployment : dict
-        Deployment configuration loaded from the deployment YAML.
-
-    trajectory : str
-        Deployment trajectory ID from the science timeseries NetCDF.
+    directory_path : str
+        Path to the directory to scan for file sizes.
 
     Returns
     -------
-    xarray.Dataset
-        Updated profile dataset containing ESD-specific metadata.
+    set[int]
+        Set of unique file sizes in bytes.
     """
-
-    # COPY DATASET BEFORE MODIFYING
-    ds = ds.copy()
-
-    # LOAD DEPLOYMENT METADATA
-    meta = deployment["metadata"]
-    instrument_meta = deployment["glider_devices"]
-
-    # TRAJECTORY
-    # ESD USES THE DEPLOYMENT ID FROM THE SCIENCE TIMESERIES
-    ds["trajectory"] = xr.DataArray(
-        np.bytes_(trajectory)
-    )
-
-    ds["trajectory"].attrs.update(
-        {
-            "cf_role": "trajectory_id",
-            "comment": (
-                "A trajectory is a single deployment of a glider "
-                "and may span multiple data files."
-            ),
-            "long_name": "Trajectory/Deployment Name",
-        }
-    )
-
-    # PLATFORM
-    ds["platform"].attrs["id"] = meta["glider_name"]
-
-    # LIST ALL INSTRUMENTS DEFINED IN glider_devices
-    instrument_str = ", ".join(
-        instrument_meta.keys()
-    )
-
-    ds["platform"].attrs["instrument"] = instrument_str
-
-    ds["platform"].attrs["long_name"] = (
-        f"{meta['glider_model']} "
-        f"{meta['glider_name']}"
-    )
-
-    # REMOVE INSTRUMENT GLOBAL ATTRIBUTES
-    # Instrument metadata are stored on instrument variables instead.
-    for attr_name in list(ds.attrs):
-        if attr_name.startswith("instrument_"):
-            del ds.attrs[attr_name]
-
-    # INSTRUMENTS
-    for name, attrs in instrument_meta.items():
-
-        # pyglider ALREADY CREATES instrument_ctd
-        # CREATE ADDITIONAL ESD INSTRUMENT VARIABLES
-        if name not in ds.variables:
-            ds[name] = xr.DataArray(
-                np.int32(1)
-            )
-
-        # APPLY INSTRUMENT METADATA FROM glider_devices
-        for attr_name, attr_value in attrs.items():
-
-            # _FillValue IS HANDLED THROUGH NETCDF ENCODING
-            if attr_name == "_FillValue":
+    file_sizes = set()
+    
+    for root, _, files in os.walk(directory_path):
+        for file_name in files:
+            file_path = os.path.join(root, file_name)
+            try:
+                # Get the file size in bytes and add to the set
+                size = os.path.getsize(file_path)
+                file_sizes.add(size)
+            except (OSError, FileNotFoundError):
+                # Handles broken symlinks or permission errors smoothly
                 continue
-
-            ds[name].attrs[attr_name] = attr_value
-
-    return ds
-
-
-def create_ngdac_profiles(
-    inname,
-    outdir,
-    deploymentyaml,
-    force=False,
-):
-    """
-    Create NGDAC profile NetCDF files from a science timeseries NetCDF.
-
-    Individual profiles are created using pyglider's
-    ``extract_timeseries_profiles`` function in a temporary directory.
-    Each profile is updated with ESD-specific NGDAC metadata and written
-    as a new NetCDF file using the glider name and profile timestamp.
-    The input science NetCDF is expected to have already undergone QARTOD
-    quality control.
-
-    Parameters
-    ----------
-    inname : str or Path
-        Science timeseries NetCDF file to break into profiles.
-
-    outdir : str or Path
-        Directory where final profile NetCDF files are written.
-
-    deploymentyaml : str or Path
-        Deployment YAML file used to create the timeseries NetCDF.
-
-    force : bool, default False
-        Force overwriting existing profile NetCDF files.
-
-    Returns
-    -------
-    None
-    """
-
-    # READ DEPLOYMENT CONFIGURATION
-    with open(deploymentyaml) as fin:
-        deployment = yaml.safe_load(fin)
-
-    # GET GLIDER NAME FOR PROFILE FILENAMES
-    glider_name = deployment["metadata"]["glider_name"]
-
-    # GET DEPLOYMENT TRAJECTORY ID FROM SCIENCE NETCDF
-    with xr.open_dataset(inname) as ds:
-        trajectory = ds.attrs["id"]
-
-    # CREATE OUTPUT DIRECTORY
-    outdir = Path(outdir)
-    outdir.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    # CREATE A TEMPORARY DIRECTORY FOR pyglider OUTPUT
-    with tempfile.TemporaryDirectory() as temp_dir:
-
-        # CREATE INDIVIDUAL PROFILE NETCDF FILES USING pyglider
-        pgncprocess.extract_timeseries_profiles(
-            str(inname),
-            temp_dir,
-            [str(deploymentyaml)],
-            force=True,
-        )
-
-        # FIND THE PROFILE FILES CREATED BY pyglider
-        profile_files = sorted(
-            Path(temp_dir).glob("*.nc")
-        )
-
-        # PROCESS EACH PROFILE
-        for profile_file in profile_files:
-
-            # GET PROFILE TIMESTAMP FROM pyglider FILENAME
-            profile_timestamp = profile_file.stem.split("-", 1)[1]
-
-            # CREATE FINAL ESD FILENAME
-            outname = (
-                outdir
-                / f"{glider_name}-{profile_timestamp}.nc"
-            )
-
-            # CHECK WHETHER FINAL FILE ALREADY EXISTS
-            if outname.exists() and not force:
-                _log.warning(
-                    "%s already exists. Use force=True to overwrite.",
-                    outname,
-                )
-
-            # APPLY ESD-SPECIFIC METADATA
-            with xr.open_dataset(
-                profile_file,
-                decode_times=False,
-            ) as ds:
-                ds_new = update_ngdac_profile_attributes(
-                    ds,
-                    deployment,
-                    trajectory,
-                )
-
-                ds_new.to_netcdf(
-                    outname,
-                    mode="w",
-                )
+                
+    return file_sizes
