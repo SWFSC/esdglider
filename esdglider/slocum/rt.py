@@ -1,5 +1,6 @@
 # functions for real-time processing in GCP
 
+import json
 import logging
 import re
 import shutil
@@ -17,7 +18,9 @@ def sync_sfmc_deployment(
     sfmc_path: str | Path,
     cache_path: str | Path,
     secret_id: str = defaults.SECRET_ID_SFMC,
-    project_id: str = defaults.GCP_PROJECT_ID,
+    # TODO(sfmc-secret-prod): Switch default back to defaults.GCP_PROJECT_ID
+    # once 'sfmc-api-gliderviewer' is created in ggn-nmfs-swfscesd-prod-1.
+    project_id: str = defaults.SFMC_SECRET_PROJECT_ID,
 ) -> None:
     """
     Sync files from SFMC and distribute them to local cache and GCS buckets.
@@ -32,15 +35,21 @@ def sync_sfmc_deployment(
         The local path to store downloaded SFMC files.
     cache_path : str | Path
         The local path to the cache file directory.
-    gcpproject_id : str, optional
-        The GCP project ID. Defaults to `defaults.GCP_PROJECT_ID`.
     secret_id : str, optional
-        The secret ID for accessing the SFMC password. Defaults to `defaults.SECRET_ID_SFMC`.
+        The Secret Manager secret ID containing the SFMC REST API JSON
+        credentials (``{"clientId": ..., "secret": ...}``). Defaults to
+        ``defaults.SECRET_ID_SFMC``.
+    project_id : str, optional
+        The GCP project ID containing the secret. Defaults to
+        ``defaults.SFMC_SECRET_PROJECT_ID``.
 
     Raises
     ------
     FileNotFoundError
         If the cache destination path does not exist.
+    ValueError
+        If the SFMC secret payload is not valid JSON containing ``clientId``
+        and ``secret``.
     """
     _log.info("Starting SFMC deployment sync for %s", deployment_name)
     year = utils.get_path_year(deployment_name)
@@ -49,19 +58,29 @@ def sync_sfmc_deployment(
     sfmc_local_path = Path(sfmc_path).expanduser().resolve() / f"sfmc-{deployment_name}"
     sfmc_local_path.mkdir(parents=True, exist_ok=True)
 
-    # 1b. Generate remote directory for the SFMC server
+    # 1b. Determine glider name for the SFMC REST API
     glider = utils.get_glider_name(deployment_name)
-    remote_dir = Path(defaults.SFMC_REMOTE_BASE_DIR) / glider / "from-glider"
 
-    # 1c. Retrieve secret
-    sfmc_password = gcp.access_secret_version(secret_id, project_id)
+    # 1c. Retrieve SFMC API credentials from Secret Manager
+    raw_secret = gcp.access_secret_version(secret_id, project_id)
+    try:
+        sfmc_creds = json.loads(raw_secret)
+        client_id = sfmc_creds["clientId"]
+        client_secret = sfmc_creds["secret"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        msg = (
+            f"Secret '{secret_id}' in project '{project_id}' must be a JSON "
+            "object with 'clientId' and 'secret' keys."
+        )
+        _log.error(msg)
+        raise ValueError(msg) from exc
 
-    # 2. ingest files from SFMC
-    pipeline.rsync_from_sfmc(
-        # deployment_name=deployment_name,
+    # 2. Ingest files from SFMC via REST API
+    pipeline.download_from_sfmc(
         local_dir=sfmc_local_path,
-        remote_dir=remote_dir,
-        password=sfmc_password,
+        glider_name=glider,
+        client_id=client_id,
+        client_secret=client_secret,
     )
 
     # 3. Check for unexpected file extensions

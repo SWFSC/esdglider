@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import zipfile
 from datetime import datetime
 from importlib import metadata
 from pathlib import Path
@@ -2024,3 +2025,158 @@ def rsync_from_sfmc(
         raise ValueError(f"Unsuccessful rsync with SFMC dockserver: {retcode.stderr.strip()}")
 
     _log.info("Successfully completed rsync from SFMC.")
+
+
+def download_from_sfmc(
+    local_dir: str | Path,
+    glider_name: str,
+    client_id: str,
+    client_secret: str,
+    *,
+    host: str = defaults.SFMC_HOST,
+    folder: str = "from-glider",
+    file_filter: str = "*",
+    verify_ssl: bool = False,
+    timeout: int = 120,
+) -> None:
+    """
+    Download files for a glider from the SFMC REST API into a local directory.
+
+    Authenticates against ``POST /sfmc/api/signin`` using the provided API
+    client credentials, downloads a zip archive of matching files from
+    ``GET /sfmc/api/v1/download-glider-files/{glider_name}/{folder}``, and
+    extracts the archive into ``local_dir`` (clearing existing contents only
+    after the download succeeds, matching ``rsync --delete`` mirror semantics).
+
+    Parameters
+    ----------
+    local_dir : str | Path
+        Local directory where downloaded files will be extracted.
+    glider_name : str
+        Glider name registered in SFMC (for example, ``"calanus"``).
+    client_id : str
+        SFMC REST API client ID.
+    client_secret : str
+        SFMC REST API client secret.
+    host : str, optional
+        SFMC server hostname. Defaults to ``defaults.SFMC_HOST``.
+    folder : str, optional
+        Remote SFMC glider folder to download. Defaults to ``"from-glider"``.
+    file_filter : str, optional
+        Wildcard filter for files to download. Defaults to ``"*"``.
+    verify_ssl : bool, optional
+        Whether to verify the SFMC TLS certificate chain. Defaults to ``False``
+        because SFMC serves an incomplete/self-signed certificate chain.
+    timeout : int, optional
+        HTTP request timeout in seconds for the download. Defaults to ``120``.
+
+    Raises
+    ------
+    ImportError
+        If ``requests`` is not installed.
+    ValueError
+        If authentication fails, the download fails, or the response is not a
+        valid zip archive.
+    """
+    try:
+        import requests
+        import urllib3
+    except ImportError as exc:
+        raise ImportError(
+            "The 'requests' package is required to download from the SFMC API. "
+            "Install it with `pip install 'esdglider[gcp]'`."
+        ) from exc
+
+    if not verify_ssl:
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+    target_path = Path(local_dir).expanduser().resolve()
+    target_path.mkdir(parents=True, exist_ok=True)
+
+    _log.info(
+        "Authenticating with SFMC REST API (%s) for glider %s",
+        host,
+        glider_name,
+    )
+    signin_url = f"https://{host}/sfmc/api/signin"
+    try:
+        signin_resp = requests.post(
+            signin_url,
+            json={"clientId": client_id, "secret": client_secret},
+            timeout=30,
+            verify=verify_ssl,
+        )
+        signin_resp.raise_for_status()
+        token = signin_resp.json()["token"]
+    except (requests.RequestException, KeyError, ValueError) as exc:
+        _log.error("SFMC REST API authentication failed: %s", exc)
+        raise ValueError(f"SFMC REST API authentication failed: {exc}") from exc
+
+    download_url = (
+        f"https://{host}/sfmc/api/v1/download-glider-files/"
+        f"{glider_name}/{folder}"
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    params = {"filter": file_filter}
+
+    _log.info(
+        "Downloading %s files for glider %s from SFMC REST API",
+        folder,
+        glider_name,
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        zip_path = Path(tmp_dir) / f"{glider_name}-{folder}.zip"
+        try:
+            with requests.get(
+                download_url,
+                headers=headers,
+                params=params,
+                stream=True,
+                timeout=timeout,
+                verify=verify_ssl,
+            ) as resp:
+                resp.raise_for_status()
+                with zip_path.open("wb") as out_f:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if chunk:
+                            out_f.write(chunk)
+        except requests.RequestException as exc:
+            _log.error("Error downloading from SFMC REST API: %s", exc)
+            raise ValueError(
+                f"Unsuccessful download from SFMC REST API: {exc}"
+            ) from exc
+
+        if not zipfile.is_zipfile(zip_path):
+            msg = (
+                f"SFMC REST API response for {glider_name}/{folder} "
+                "was not a valid zip archive"
+            )
+            _log.error(msg)
+            raise ValueError(msg)
+
+        # Clear existing local_dir contents only after download & zip validation
+        for existing in target_path.iterdir():
+            if existing.is_dir():
+                shutil.rmtree(existing)
+            else:
+                existing.unlink()
+
+        extracted_count = 0
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                dest_path = (target_path / Path(member.filename).name).resolve()
+                if dest_path.parent != target_path:
+                    raise ValueError(
+                        f"Unsafe zip member path in SFMC archive: {member.filename}"
+                    )
+                with zf.open(member, "r") as src, dest_path.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                extracted_count += 1
+
+    _log.info(
+        "Successfully downloaded and extracted %d files from SFMC for %s.",
+        extracted_count,
+        glider_name,
+    )
