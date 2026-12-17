@@ -110,10 +110,7 @@ def imagery_timeseries(ds, img_paths):
     # _log.info(f"Using images directory {imagedir}")
     _log.info("Using image metadata directory %s", metadir)
 
-    csv_file =  img_paths["imgcsv"]
-    if os.path.isfile(csv_file):
-        _log.info("Deleting old imagery ancillary data file: %s", csv_file)
-        os.remove(csv_file)
+    csv_file = img_paths["imgcsv"]
 
 
     # --------------------------------------------

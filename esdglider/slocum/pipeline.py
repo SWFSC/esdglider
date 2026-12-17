@@ -47,6 +47,23 @@ DEPTH_MAX = 1200.1
 MAXGAP_SECONDS = 60
 
 
+def _promote_file(src: str | Path, dst: str | Path) -> str:
+    """Copy a staged output file to its final destination without pre-deleting.
+
+    Args:
+        src: Path to the finished file inside a temporary staging directory.
+        dst: Final destination file path (parent directories are created if
+            missing).
+
+    Returns:
+        Final destination path as a string.
+    """
+    dst_path = Path(dst)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst_path)
+    return str(dst_path)
+
+
 def generate_timeseries(
     deployment_name: str, 
     mode: str, 
@@ -175,13 +192,9 @@ def generate_timeseries(
                 "netcdf_variables for sci_use_m_depth"
             )
 
-    # If writing any, remove plots
     if write_raw or write_eng or write_sci:
         # Check which dbdreader backend is being used
         utils.check_dbdreader_c_extension()
-
-        # If writing any new files, remove plots
-        utils.rmtree(glider_paths["plotdir"])
 
     # --------------------------------------------
     # Raw
@@ -193,80 +206,81 @@ def generate_timeseries(
     prof_summ_path = glider_paths["profsummpath"]
 
     if write_raw:
-        # Remove relevant files
-        _clear_raw_ts(glider_paths, mode)
-
-        # Make directories, if necessary
-        utils.makedirs_pass(rawdir)
-        utils.makedirs_pass(ancdir)
-
         _log.info("Generating raw nc")
         raw_yaml_list = [
-            deploymentyaml, 
-            paths.get_path_yaml_slocum_vars("raw")
+            deploymentyaml,
+            paths.get_path_yaml_slocum_vars("raw"),
         ]
 
-        outname_tsraw = core.binary_to_raw_timeseries(
-            glider_paths["binarydir"],
-            glider_paths["cacdir"],
-            rawdir,
-            raw_yaml_list, 
-            search=binary_search,
-            include_source=True,
-            fnamesuffix=f"-{mode}-raw",
-            prof_depth_var=prof_depth_var,
-            prof_args=prof_args,
-        )
+        with tempfile.TemporaryDirectory(prefix="esdglider-raw-") as stage_dir:
+            staged_raw = core.binary_to_raw_timeseries(
+                glider_paths["binarydir"],
+                glider_paths["cacdir"],
+                stage_dir,
+                raw_yaml_list,
+                search=binary_search,
+                include_source=True,
+                fnamesuffix=f"-{mode}-raw",
+                prof_depth_var=prof_depth_var,
+                prof_args=prof_args,
+            )
 
-        _log.info("Post-processing raw timeseries: %s", outname_tsraw)
-        tsraw = xr.load_dataset(outname_tsraw)
+            _log.info("Post-processing raw timeseries: %s", staged_raw)
+            tsraw = xr.load_dataset(staged_raw)
 
-        # Attributes
-        processing_level_l0 = (
-            "Raw Slocum glider time-series dataset from the native "
-            "data file format. "
-            "Level 0 (L0) processed data timeseries; no corrections, "
-            "data screening, or quality control provided."
-        )
-        tsraw = postproc_attrs(
-            tsraw, 
-            mode, 
-            file_info=file_info,
-            start_date=start_date, 
-            processing_level=processing_level_l0,
-        )
+            # Attributes
+            processing_level_l0 = (
+                "Raw Slocum glider time-series dataset from the native "
+                "data file format. "
+                "Level 0 (L0) processed data timeseries; no corrections, "
+                "data screening, or quality control provided."
+            )
+            tsraw = postproc_attrs(
+                tsraw,
+                mode,
+                file_info=file_info,
+                start_date=start_date,
+                processing_level=processing_level_l0,
+            )
 
-        tsraw.to_netcdf(
-            outname_tsraw, 
-            mode="w", 
-            encoding={'time': core.TIME_ENCODING}, 
-        )
+            tsraw.to_netcdf(
+                staged_raw,
+                mode="w",
+                encoding={"time": core.TIME_ENCODING},
+            )
 
-        # Save profile summary, get profile index attributes
-        _log.info("Writing profile summary CSV to %s", prof_summ_path)
-        prof_summ = prof.calc_profile_summary(tsraw, prof_depth_var)
-        prof_summ.to_csv(prof_summ_path, index=False)
-        num_dives = np.count_nonzero(prof_summ.profile_direction.values == 1)
-        _log.info("Deployment %s performed %s dives", deployment_name, num_dives)
+            # Calculate profile summary and run sanity checks before promoting
+            staged_prof_summ = Path(stage_dir) / Path(prof_summ_path).name
+            prof_summ = prof.calc_profile_summary(tsraw, prof_depth_var)
+            prof_summ.to_csv(staged_prof_summ, index=False)
+            num_dives = np.count_nonzero(prof_summ.profile_direction.values == 1)
+            _log.info("Deployment %s performed %s dives", deployment_name, num_dives)
 
-        prof_index_attrs = tsraw["profile_index"].attrs
+            prof_index_attrs = dict(tsraw["profile_index"].attrs)
 
-        # Profile and depth sanity checks
-        _log.info("raw timeseries checks")
-        _log.info("Running profile checks on profile depth var, '%s'", prof_depth_var)
-        prof.check_profiles(prof_summ)
+            _log.info("raw timeseries checks")
+            _log.info("Running profile checks on profile depth var, '%s'", prof_depth_var)
+            prof.check_profiles(prof_summ)
 
-        _log.info("Running profile checks on other depth var, '%s'", other_depth_var)
-        prof_summ2 = prof.calc_profile_summary(tsraw, other_depth_var)
-        prof.check_profiles(prof_summ2)
+            _log.info("Running profile checks on other depth var, '%s'", other_depth_var)
+            prof_summ2 = prof.calc_profile_summary(tsraw, other_depth_var)
+            prof.check_profiles(prof_summ2)
 
-        utils.check_depth(tsraw["m_depth"], tsraw["depth_ctd"])
+            utils.check_depth(tsraw["m_depth"], tsraw["depth_ctd"])
+
+            # Promote staged outputs only after all generation & checks succeed
+            outname_tsraw = _promote_file(
+                staged_raw,
+                Path(rawdir) / Path(staged_raw).name,
+            )
+            _log.info("Writing profile summary CSV to %s", prof_summ_path)
+            _promote_file(staged_prof_summ, prof_summ_path)
 
     else:
         _log.info("Not writing raw nc. Looking for pre-existing files")
         # Get profile summary
         prof_summ_path = glider_paths["profsummpath"]
-        try: 
+        try:
             prof_summ = pd.read_csv(
                 glider_paths["profsummpath"],
                 parse_dates=["start_time", "end_time"],
@@ -279,12 +293,11 @@ def generate_timeseries(
         try:
             with xr.open_dataset(outname_tsraw) as tsraw:
                 _log.debug("Opened existing raw nc file: %s", outname_tsraw)
-                prof_index_attrs = tsraw["profile_index"].attrs
+                prof_index_attrs = dict(tsraw["profile_index"].attrs)
         except FileNotFoundError:
             _log.error("The raw nc file not found: %s", outname_tsraw)
             raise FileNotFoundError(f"File not found: {outname_tsraw}")
 
-    prof_index_attrs = tsraw["profile_index"].attrs
     prof_index_attrs["sources"] += ", from raw dataset"
 
 
@@ -292,136 +305,136 @@ def generate_timeseries(
     # Eng Timeseries
 
     if write_eng:
-        # Remove relevant files
-        _clear_eng_ts(glider_paths)
-
-        # Make directories, if necessary
-        utils.makedirs_pass(tsdir)
-
         # Engineering - uses m_depth as time base
         _log.info("Generating engineering timeseries")
-        outname_tseng = pgslocum.binary_to_timeseries(
-            glider_paths["binarydir"],
-            glider_paths["cacdir"],
-            tsdir,
-            [deploymentyaml, paths.get_path_yaml_slocum_vars("eng")],
-            search=binary_search,
-            fnamesuffix=f"-{mode}-eng",
-            time_base="m_depth",
-            profile_filt_time=None,  # type: ignore
-            maxgap=maxgap,
-        )
-
-        _log.info(f"Post-processing engineering timeseries: {outname_tseng}")
-        tseng = xr.load_dataset(outname_tseng)
-        tseng = postproc_tsl1_eng(
-            tseng, 
-            mode, 
-            maxgap, 
-            file_info=file_info,
-            start_date=start_date, 
-            prof_summ=prof_summ,
-            prof_index_attrs=prof_index_attrs,
-        )
-        pgutils._save_dataset(
-            tseng,
-            outname_tseng, 
-            deployment, 
-            mode='w',
-            encoding={'time': core.TIME_ENCODING},
-        )
-        del tseng
-
-    # --------------------------------------------
-    # Sci Timeseries
-    if write_sci:
-        # Remove relevant files
-        _clear_sci_ts(glider_paths, mode)
-
-        # Make directories, if necessary
-        utils.makedirs_pass(tsdir)
-
-        if sci_use_m_depth: 
-            _log.info("Generating science timeseries, via raw_to_sci_timeseries")
-            with tempfile.TemporaryDirectory() as temp_dir:
-                _log.info("Creating temporary raw timeseries in %s", temp_dir)
-                outname_temp = core.binary_to_raw_timeseries(
-                    glider_paths["binarydir"],
-                    glider_paths["cacdir"],
-                    temp_dir,
-                    deploymentyaml, 
-                    search=binary_search,
-                    fnamesuffix="-temp",
-                    pressure_var="pressure", 
-                    prof_depth_var=None,
-                )
-
-                _log.info("Processing raw timeseries to science timeseries")
-                outname_tssci = core.raw_to_sci_timeseries(
-                    outname_temp,
-                    tsdir,
-                    deploymentyaml,
-                    fnamesuffix=f"-{mode}-sci",
-                    maxgap=maxgap,
-                )
-            drop_vars = None
-
-        else:            
-            time_base_var = "sci_water_pressure"
-            _log.info(
-                "Generating science timeseries, "
-                + "via pyglider with %s as time_base sensor", 
-                time_base_var
-            )
-            outname_tssci = pgslocum.binary_to_timeseries(
+        with tempfile.TemporaryDirectory(prefix="esdglider-eng-") as stage_dir:
+            staged_eng = pgslocum.binary_to_timeseries(
                 glider_paths["binarydir"],
                 glider_paths["cacdir"],
-                tsdir,
-                deploymentyaml,
+                stage_dir,
+                [deploymentyaml, paths.get_path_yaml_slocum_vars("eng")],
                 search=binary_search,
-                fnamesuffix=f"-{mode}-sci",
-                time_base=time_base_var,
+                fnamesuffix=f"-{mode}-eng",
+                time_base="m_depth",
                 profile_filt_time=None,  # type: ignore
                 maxgap=maxgap,
             )
 
-            # Drop rows in science where pressure is nan, because:
-            #   1) in principle there should be no depth if pressure is nan
-            #   2) pyglider does a 'zero screen'
-            #   3) nan pressure values all appear to be at the surface,
-            #       and often have weird associated values
-            drop_vars = ["pressure"]
-
-        _log.info("Post-processing science timeseries: %s", outname_tssci)
-        tssci = xr.load_dataset(outname_tssci)
-        tssci = postproc_tsl1_sci(
-            tssci, 
-            mode, 
-            maxgap, 
-            sci_use_m_depth=sci_use_m_depth,
-            file_info=file_info,
-            start_date=start_date, 
-            drop_vars=drop_vars, 
-            prof_summ=prof_summ,
-            prof_index_attrs=prof_index_attrs,
-        )
-        pgutils._save_dataset(
-            tssci,
-            outname_tssci, 
-            deployment, 
-            mode='w',
-            encoding={'time': core.TIME_ENCODING},
-        )        
-        del tssci
-
-        if run_qc:
-            _log.debug("Creating qc variables for science netCDF files")
-            qartod.run_qartod_qc(
-                input_file=outname_tssci,
-                output_file=outname_tssci,
-                overwrite_qc=True
+            _log.info("Post-processing engineering timeseries: %s", staged_eng)
+            tseng = xr.load_dataset(staged_eng)
+            tseng = postproc_tsl1_eng(
+                tseng,
+                mode,
+                maxgap,
+                file_info=file_info,
+                start_date=start_date,
+                prof_summ=prof_summ,
+                prof_index_attrs=prof_index_attrs,
             )
-            _log.info("Completed QARTOD QC workflow for science timeseries")
+            pgutils._save_dataset(
+                tseng,
+                staged_eng,
+                deployment,
+                mode="w",
+                encoding={"time": core.TIME_ENCODING},
+            )
+            del tseng
+
+            outname_tseng = _promote_file(
+                staged_eng,
+                Path(tsdir) / Path(staged_eng).name,
+            )
+
+    # --------------------------------------------
+    # Sci Timeseries
+    if write_sci:
+        with tempfile.TemporaryDirectory(prefix="esdglider-sci-") as stage_dir:
+            if sci_use_m_depth:
+                _log.info("Generating science timeseries, via raw_to_sci_timeseries")
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    _log.info("Creating temporary raw timeseries in %s", temp_dir)
+                    outname_temp = core.binary_to_raw_timeseries(
+                        glider_paths["binarydir"],
+                        glider_paths["cacdir"],
+                        temp_dir,
+                        deploymentyaml,
+                        search=binary_search,
+                        fnamesuffix="-temp",
+                        pressure_var="pressure",
+                        prof_depth_var=None,
+                    )
+
+                    _log.info("Processing raw timeseries to science timeseries")
+                    staged_sci = core.raw_to_sci_timeseries(
+                        outname_temp,
+                        stage_dir,
+                        deploymentyaml,
+                        fnamesuffix=f"-{mode}-sci",
+                        maxgap=maxgap,
+                    )
+                drop_vars = None
+
+            else:
+                time_base_var = "sci_water_pressure"
+                _log.info(
+                    "Generating science timeseries, "
+                    "via pyglider with %s as time_base sensor",
+                    time_base_var,
+                )
+                staged_sci = pgslocum.binary_to_timeseries(
+                    glider_paths["binarydir"],
+                    glider_paths["cacdir"],
+                    stage_dir,
+                    deploymentyaml,
+                    search=binary_search,
+                    fnamesuffix=f"-{mode}-sci",
+                    time_base=time_base_var,
+                    profile_filt_time=None,  # type: ignore
+                    maxgap=maxgap,
+                )
+
+                # Drop rows in science where pressure is nan, because:
+                #   1) in principle there should be no depth if pressure is nan
+                #   2) pyglider does a 'zero screen'
+                #   3) nan pressure values all appear to be at the surface,
+                #       and often have weird associated values
+                drop_vars = ["pressure"]
+
+            _log.info("Post-processing science timeseries: %s", staged_sci)
+            tssci = xr.load_dataset(staged_sci)
+            tssci = postproc_tsl1_sci(
+                tssci,
+                mode,
+                maxgap,
+                sci_use_m_depth=sci_use_m_depth,
+                file_info=file_info,
+                start_date=start_date,
+                drop_vars=drop_vars,
+                prof_summ=prof_summ,
+                prof_index_attrs=prof_index_attrs,
+            )
+            pgutils._save_dataset(
+                tssci,
+                staged_sci,
+                deployment,
+                mode="w",
+                encoding={"time": core.TIME_ENCODING},
+            )
+            del tssci
+
+            if run_qc:
+                _log.debug("Creating qc variables for science netCDF files")
+                qartod.run_qartod_qc(
+                    input_file=staged_sci,
+                    output_file=staged_sci,
+                    overwrite_qc=True,
+                )
+                _log.info("Completed QARTOD QC workflow for science timeseries")
+
+            outname_tssci = _promote_file(
+                staged_sci,
+                Path(tsdir) / Path(staged_sci).name,
+            )
 
 
     # --------------------------------------------
@@ -473,63 +486,6 @@ def generate_timeseries(
         "outname_tseng": outname_tseng,
         "outname_tssci": outname_tssci,
     }
-
-
-def _clear_raw_ts(glider_paths: dict, mode: str):
-    """
-    Remove (purge) relevant files if rewriting the raw timeseries
-    Returns nothing
-    """
-    utils.rmtree(glider_paths["ngdacdir"])
-    utils.rmtree(glider_paths["plotdir"])
-
-    for dir_key in ["rawdir", "ancillarydir"]:
-        dir = Path(glider_paths[dir_key])
-        regex = f"*-{mode}-*"
-        _log.debug("Removing files with regex %s from directory: %s", regex, dir)
-
-        matching_files = [str(f) for f in dir.glob(regex) if f.is_file()]
-        for f in matching_files:
-            utils.remove_file(f)
-
-
-def _clear_eng_ts(glider_paths: dict):
-    """
-    Remove (purge) relevant files if rewriting the engineering timeseries
-    Returns nothing
-    """
-    utils.rmtree(glider_paths["plotdir"])
-    utils.remove_file(glider_paths["tsengpath"])
-
-
-def _clear_sci_ts(glider_paths: dict, mode: str):
-    """
-    Remove (purge) relevant files if rewriting the science timeseries
-    Returns nothing
-    """
-    utils.rmtree(glider_paths["ngdacdir"])
-    utils.rmtree(glider_paths["plotdir"])
-
-    utils.remove_file(glider_paths["tsscipath"])
-
-    for dir_key in ["griddir"]:
-        dir = Path(glider_paths[dir_key])
-        regex = f"*-{mode}-*"
-        _log.debug("Removing files with regex %s from directory: %s", regex, dir)
-
-        matching_files = [str(f) for f in dir.glob(regex) if f.is_file()]
-        for f in matching_files:
-            utils.remove_file(f)
-
-    # Clear imagery timeseries and echoview files, if they exist
-    imgcsv = paths.get_helper_path_imgcsv(
-        glider_paths["deployment_name"], 
-        glider_paths["ancillarydir"]
-    )
-    utils.remove_file(imgcsv)
-    
-    echoview_path = paths.get_helper_path_echoview(glider_paths["ancillarydir"])
-    utils.rmtree(echoview_path)
 
 
 def postproc_attrs(
@@ -990,14 +946,14 @@ def generate_gridded(
         A dictionary containing the paths to the gridded netCDF files.
     """
     
-    if BIN_SIZES != [1, 5]:
+    if bin_sizes != [1, 5]:
         _log.warning(
-            "The bin_size variable is not the default [1, 5]. "
+            "The bin_sizes argument is not the default [1, 5]. "
             "The output paths may be different than expected."
         )
-    
-    keys_to_extract = [f"gr{i}path" for i in BIN_SIZES]
-    keys_to_return = [f"outname_gr{i}m" for i in BIN_SIZES]
+
+    keys_to_extract = [f"gr{i}path" for i in bin_sizes]
+    keys_to_return = [f"outname_gr{i}m" for i in bin_sizes]
     outname_tssci = glider_paths["tsscipath"]
     outnames = {}
 
@@ -1005,31 +961,35 @@ def generate_gridded(
         if not os.path.isfile(outname_tssci):
             _log.error("Could not find %s", outname_tssci)
             raise FileNotFoundError(f"Could not find {outname_tssci}")
-        
-        utils.rmtree(glider_paths["plotdir"])
-        for ke in keys_to_extract:
-            utils.remove_file(glider_paths[ke])
 
         _log.info("Gridding science data using given 'depth' var")
-        # outnames = _run_pyglider_gridding(outname_tssci, glider_paths)
+        with tempfile.TemporaryDirectory(prefix="esdglider-grid-") as stage_dir:
+            staged_files: list[tuple[int, str]] = []
+            for i in bin_sizes:
+                _log.info("Generating %sm gridded data", i)
+                staged_gr = pgncprocess.make_gridfiles(
+                    outname_tssci,
+                    stage_dir,
+                    glider_paths["deploymentyaml"],
+                    depth_bins=np.arange(0, depth_bin_max, i),
+                    fnamesuffix=f"-{glider_paths['mode']}-{i}m",
+                )
+                staged_files.append((i, staged_gr))
 
-        for i in bin_sizes:
-            _log.info("Generating %sm gridded data", i)
-            outname_gr = pgncprocess.make_gridfiles(
-                outname_tssci,
-                glider_paths["griddir"],
-                glider_paths["deploymentyaml"],
-                depth_bins=np.arange(0, depth_bin_max, i),
-                fnamesuffix=f"-{glider_paths['mode']}-{i}m",
-            )
-            outnames = outnames | {f"outname_gr{i}m": outname_gr}
+            # Promote all gridded files only after every bin size succeeds
+            for i, staged_gr in staged_files:
+                outname_gr = _promote_file(
+                    staged_gr,
+                    Path(glider_paths["griddir"]) / Path(staged_gr).name,
+                )
+                outnames = outnames | {f"outname_gr{i}m": outname_gr}
         _log.debug("gridded outnames %s", "; ".join(outnames))
 
     else:
         _log.info("Not writing gridded nc")
         for kr, ke in zip(keys_to_return, keys_to_extract):
             outnames |= {kr: glider_paths[ke]}
-        
+
     return outnames
 
 

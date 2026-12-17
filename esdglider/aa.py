@@ -1,6 +1,9 @@
 import datetime
 import logging
 import math
+import shutil
+import tempfile
+from pathlib import Path
 
 import pandas as pd
 import xarray as xr
@@ -98,78 +101,81 @@ def ancillary_echoview(ds: xr.Dataset, aa_paths: dict):
         utils.get_deployment_name(ds)
     )
 
-    # Prep - making paths, variables, etc used throughout
-    path_echoview = aa_paths["echoviewdir"]
-    utils.rmtree(path_echoview)
-    utils.mkdir_pass(aa_paths["ancdir"])
-    utils.mkdir_pass(path_echoview)
-    # file_echoview_pre = os.path.join(path_echoview, deployment_name)
-    _log.info(f"Will write echoview ancillary data files to {path_echoview}")
+    # Prep - stage all outputs locally and promote only after all files succeed
+    path_echoview = Path(aa_paths["echoviewdir"])
+    _log.info("Will write echoview ancillary data files to %s", path_echoview)
 
     ds_dt = ds.time.values.astype("datetime64[s]").astype(datetime.datetime)
     mdy_str = [i.strftime("%m/%d/%Y") for i in ds_dt]
     hms_str = [i.strftime("%H:%M:%S") for i in ds_dt]
 
-    # Regions
-    _log.info("Processing regions files")
-    regions_df = regions_evr(ds, aa_paths["evrpathprefix"])
-    # regions_df_path = f"{file_echoview_pre}-regions.csv"
-    regions_csv = aa_paths["regionspath"]
-    _log.info("Writing regions CSV to %s", regions_csv)
-    regions_df.to_csv(regions_csv, index=False)
+    with tempfile.TemporaryDirectory(prefix="esdglider-echoview-") as stage_dir:
+        stage_path = Path(stage_dir)
 
-    _log.info("Other echoview ancillary data files")
-    # Pitch
-    _log.debug("pitch")
-    pitch_df = pd.DataFrame(
-        {
-            "Pitch_date": mdy_str,
-            "Pitch_time": hms_str,
-            "Pitch_angle": [math.degrees(x) for x in ds["pitch"].values],
-        },
-    )
-    # pitch_df.to_csv(f"{file_echoview_pre}.pitch.csv", index=False)
-    pitch_df.to_csv(aa_paths["pitchpath"], index=False)
+        # Regions
+        _log.info("Processing regions files")
+        staged_evr_prefix = str(stage_path / Path(aa_paths["evrpathprefix"]).name)
+        regions_df = regions_evr(ds, staged_evr_prefix)
+        staged_regions_csv = stage_path / Path(aa_paths["regionspath"]).name
+        _log.info("Writing regions CSV to %s", aa_paths["regionspath"])
+        regions_df.to_csv(staged_regions_csv, index=False)
 
-    # Roll
-    _log.debug("roll")
-    roll_df = pd.DataFrame(
-        {
-            "Roll_date": mdy_str,
-            "Roll_time": hms_str,
-            "Roll_angle": [math.degrees(x) for x in ds["roll"].values],
-        },
-    )
-    # roll_df.to_csv(f"{file_echoview_pre}.roll.csv", index=False)
-    roll_df.to_csv(aa_paths["rollpath"], index=False)
+        _log.info("Other echoview ancillary data files")
+        # Pitch
+        _log.debug("pitch")
+        pitch_df = pd.DataFrame(
+            {
+                "Pitch_date": mdy_str,
+                "Pitch_time": hms_str,
+                "Pitch_angle": [math.degrees(x) for x in ds["pitch"].values],
+            },
+        )
+        pitch_df.to_csv(stage_path / Path(aa_paths["pitchpath"]).name, index=False)
 
-    # GPS
-    _log.debug("gps")
-    gps_df = pd.DataFrame(
-        {
-            "GPS_date": [i.strftime("%Y-%m-%d") for i in ds_dt],
-            "GPS_time": hms_str,
-            "Latitude": ds["latitude"].values,
-            "Longitude": ds["longitude"].values,
-        },
-    )
-    gps_df.to_csv(aa_paths["gpspath"], index=False)
-    # gps_df.to_csv(f"{file_echoview_pre}.gps.csv", index=False)
+        # Roll
+        _log.debug("roll")
+        roll_df = pd.DataFrame(
+            {
+                "Roll_date": mdy_str,
+                "Roll_time": hms_str,
+                "Roll_angle": [math.degrees(x) for x in ds["roll"].values],
+            },
+        )
+        roll_df.to_csv(stage_path / Path(aa_paths["rollpath"]).name, index=False)
 
-    # Depth
-    _log.debug("depth")
-    depth_df = pd.DataFrame(
-        {
-            "Depth_date": [i.strftime("%Y%m%d") for i in ds_dt],
-            "Depth_time": [f"{i.strftime('%H%M%S')}0000" for i in ds_dt],
-            "Depth": ds["depth"].values,
-            "repthree": 3,
-        },
-    )
-    depth_file = aa_paths["depthpath"]  # f"{file_echoview_pre}.depth.evl"
-    depth_df.to_csv(depth_file, index=False, header=False, sep="\t")
-    utils.line_prepender(depth_file, str(len(depth_df.index)))
-    utils.line_prepender(depth_file, "EVBD 3 8.0.73.30735")
+        # GPS
+        _log.debug("gps")
+        gps_df = pd.DataFrame(
+            {
+                "GPS_date": [i.strftime("%Y-%m-%d") for i in ds_dt],
+                "GPS_time": hms_str,
+                "Latitude": ds["latitude"].values,
+                "Longitude": ds["longitude"].values,
+            },
+        )
+        gps_df.to_csv(stage_path / Path(aa_paths["gpspath"]).name, index=False)
+
+        # Depth
+        _log.debug("depth")
+        depth_df = pd.DataFrame(
+            {
+                "Depth_date": [i.strftime("%Y%m%d") for i in ds_dt],
+                "Depth_time": [f"{i.strftime('%H%M%S')}0000" for i in ds_dt],
+                "Depth": ds["depth"].values,
+                "repthree": 3,
+            },
+        )
+        staged_depth = str(stage_path / Path(aa_paths["depthpath"]).name)
+        depth_df.to_csv(staged_depth, index=False, header=False, sep="\t")
+        utils.line_prepender(staged_depth, str(len(depth_df.index)))
+        utils.line_prepender(staged_depth, "EVBD 3 8.0.73.30735")
+
+        # Promote all staged files only after every file succeeds
+        utils.mkdir_pass(aa_paths["ancdir"])
+        path_echoview.mkdir(parents=True, exist_ok=True)
+        for staged_file in stage_path.iterdir():
+            if staged_file.is_file():
+                shutil.copy2(staged_file, path_echoview / staged_file.name)
 
     # Wrap up
     _log.info("Finished writing echoview ancillary data files")
