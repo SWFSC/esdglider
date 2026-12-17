@@ -2039,44 +2039,36 @@ def download_from_sfmc(
     verify_ssl: bool = False,
     timeout: int = 120,
 ) -> None:
-    """
-    Download files for a glider from the SFMC REST API into a local directory.
+    """Download files for a glider from the SFMC REST API into a local directory.
 
     Authenticates against ``POST /sfmc/api/signin`` using the provided API
     client credentials, downloads a zip archive of matching files from
     ``GET /sfmc/api/v1/download-glider-files/{glider_name}/{folder}``, and
-    extracts the archive into ``local_dir`` (clearing existing contents only
-    after the download succeeds, matching ``rsync --delete`` mirror semantics).
+    extracts the archive into ``local_dir`` additively (existing local files
+    not present in the archive are preserved, and existing non-empty files are
+    never overwritten by 0-byte files).
 
-    Parameters
-    ----------
-    local_dir : str | Path
-        Local directory where downloaded files will be extracted.
-    glider_name : str
-        Glider name registered in SFMC (for example, ``"calanus"``).
-    client_id : str
-        SFMC REST API client ID.
-    client_secret : str
-        SFMC REST API client secret.
-    host : str, optional
-        SFMC server hostname. Defaults to ``defaults.SFMC_HOST``.
-    folder : str, optional
-        Remote SFMC glider folder to download. Defaults to ``"from-glider"``.
-    file_filter : str, optional
-        Wildcard filter for files to download. Defaults to ``"*"``.
-    verify_ssl : bool, optional
-        Whether to verify the SFMC TLS certificate chain. Defaults to ``False``
-        because SFMC serves an incomplete/self-signed certificate chain.
-    timeout : int, optional
-        HTTP request timeout in seconds for the download. Defaults to ``120``.
+    Args:
+        local_dir: Local directory where downloaded files will be extracted.
+        glider_name: Glider name registered in SFMC (for example,
+            ``"calanus"``).
+        client_id: SFMC REST API client ID.
+        client_secret: SFMC REST API client secret.
+        host: SFMC server hostname. Defaults to ``defaults.SFMC_HOST``.
+        folder: Remote SFMC glider folder to download. Defaults to
+            ``"from-glider"``.
+        file_filter: Wildcard filter for files to download. Defaults to
+            ``"*"``.
+        verify_ssl: Whether to verify the SFMC TLS certificate chain. Defaults
+            to ``False`` because SFMC serves an incomplete/self-signed
+            certificate chain.
+        timeout: HTTP request timeout in seconds for the download. Defaults to
+            ``120``.
 
-    Raises
-    ------
-    ImportError
-        If ``requests`` is not installed.
-    ValueError
-        If authentication fails, the download fails, or the response is not a
-        valid zip archive.
+    Raises:
+        ImportError: If ``requests`` is not installed.
+        ValueError: If authentication fails, the download fails, or the
+            response is not a valid zip archive.
     """
     try:
         import requests
@@ -2154,13 +2146,6 @@ def download_from_sfmc(
             _log.error(msg)
             raise ValueError(msg)
 
-        # Clear existing local_dir contents only after download & zip validation
-        for existing in target_path.iterdir():
-            if existing.is_dir():
-                shutil.rmtree(existing)
-            else:
-                existing.unlink()
-
         extracted_count = 0
         with zipfile.ZipFile(zip_path, "r") as zf:
             for member in zf.infolist():
@@ -2171,12 +2156,31 @@ def download_from_sfmc(
                     raise ValueError(
                         f"Unsafe zip member path in SFMC archive: {member.filename}"
                     )
+                if (
+                    member.file_size == 0
+                    and dest_path.exists()
+                    and dest_path.stat().st_size > 0
+                ):
+                    _log.warning(
+                        "Skipping 0-byte SFMC file '%s' to preserve existing "
+                        "non-empty local file.",
+                        dest_path.name,
+                    )
+                    continue
                 with zf.open(member, "r") as src, dest_path.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
                 extracted_count += 1
 
-    _log.info(
-        "Successfully downloaded and extracted %d files from SFMC for %s.",
-        extracted_count,
-        glider_name,
-    )
+    if extracted_count == 0:
+        _log.warning(
+            "SFMC archive for %s/%s contained 0 files; existing local files "
+            "were preserved.",
+            glider_name,
+            folder,
+        )
+    else:
+        _log.info(
+            "Successfully downloaded and extracted %d files from SFMC for %s.",
+            extracted_count,
+            glider_name,
+        )
