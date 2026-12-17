@@ -8,11 +8,6 @@ Centralized default settings and constants for ESD glider operations.
 GCP_PROJECT_ID = "ggn-nmfs-swfscesd-prod-1"
 
 SECRET_ID_SFMC = "sfmc-api-gliderviewer"
-# TODO(sfmc-secret-prod): Once 'sfmc-api-gliderviewer' is created in
-# ggn-nmfs-swfscesd-prod-1, change SFMC_SECRET_PROJECT_ID to GCP_PROJECT_ID
-# (or remove SFMC_SECRET_PROJECT_ID and use GCP_PROJECT_ID directly in
-# esdglider/slocum/rt.py).
-SFMC_SECRET_PROJECT_ID = "ggn-nmfs-usamlr-dev-7b99"
 SECRET_ID_NGDAC = "ioos-ngdac-ftp"
 
 # -----------------------------------------------------------------------------

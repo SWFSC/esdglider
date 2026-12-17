@@ -18,9 +18,7 @@ def sync_sfmc_deployment(
     sfmc_path: str | Path,
     cache_path: str | Path,
     secret_id: str = defaults.SECRET_ID_SFMC,
-    # TODO(sfmc-secret-prod): Switch default back to defaults.GCP_PROJECT_ID
-    # once 'sfmc-api-gliderviewer' is created in ggn-nmfs-swfscesd-prod-1.
-    project_id: str = defaults.SFMC_SECRET_PROJECT_ID,
+    project_id: str = defaults.GCP_PROJECT_ID,
 ) -> None:
     """
     Sync files from SFMC and distribute them to local cache and GCS buckets.
@@ -41,7 +39,7 @@ def sync_sfmc_deployment(
         ``defaults.SECRET_ID_SFMC``.
     project_id : str, optional
         The GCP project ID containing the secret. Defaults to
-        ``defaults.SFMC_SECRET_PROJECT_ID``.
+        ``defaults.GCP_PROJECT_ID``.
 
     Raises
     ------
