@@ -1727,9 +1727,8 @@ def create_ngdac_profiles(
 
 def sync_to_ngdac(
     local_dir: str | Path,
-    # remote_dir: str | Path,
     *,
-    host: str = defaults.NGDAC_HOST, 
+    host: str = defaults.NGDAC_HOST,
     username: str = defaults.NGDAC_USER,
     secret_id: str = defaults.SECRET_ID_NGDAC,
     project_id: str = defaults.GCP_PROJECT_ID,
@@ -1737,38 +1736,29 @@ def sync_to_ngdac(
     log_file: str | Path | None = None,
     dry_run: bool = False,
 ) -> None:
-    """
-    Mirror local glider files to the IOOS NGDAC FTPS server (gliders.ioos.us).
+    """Upload local glider profile files to the IOOS NGDAC FTPS server.
 
-    Retrieves credentials from GCP Secret Manager, ensures 'deployment.json'
-    is preserved remotely, and delegates transfer to `sync_directory_to_ftp`.
+    Retrieves credentials from GCP Secret Manager, protects IOOS-managed
+    metadata files (``deployment.json`` and ``wmoid.txt``), and performs an
+    additive (non-deleting) FTPS sync via :func:`sync_directory_to_ftp`.
 
-    Parameters
-    ----------
-    local_dir : str | Path
-        The local directory path to synchronize.
-    # remote_dir : str | Path
-    #     The target directory path on the remote FTP server.
-    host : str, optional
-        The IOOS NGDAC FTP host. Defaults to `defaults.NGDAC_HOST`.
-    username : str, optional
-        The IOOS NGDAC FTP username. 
-        Defaults to `defaults.NGDAC_USER`.
-    secret_id : str, optional
-        The secret ID in Secret Manager containing the FTP password. 
-        Defaults to `defaults.SECRET_ID_NGDAC`.
-    project_id : str, optional
-        The GCP project ID containing the Secret Manager secret. 
-        Defaults to `defaults.GCP_PROJECT_ID`.
-    exclude_patterns : list[str] | str | None, optional
-        Additional glob patterns to preserve on the remote server
-        (default is None). 'deployment.json' is always preserved.
-    log_file : str | Path | None, optional
-        Local file path where LFTP will log operations.
-        If None (default), logging will be directed to the module logger.
-    dry_run : bool, optional
-        Whether to simulate the mirror without transferring or deleting files
-        (default is False).
+    Args:
+        local_dir: Local directory path containing NGDAC profile NetCDF files.
+        host: IOOS NGDAC FTPS host. Defaults to ``defaults.NGDAC_HOST``.
+        username: IOOS NGDAC FTPS username. Defaults to ``defaults.NGDAC_USER``.
+        secret_id: Secret Manager secret ID containing the FTP password.
+            Defaults to ``defaults.SECRET_ID_NGDAC``.
+        project_id: GCP project ID containing ``secret_id``. Defaults to
+            ``defaults.GCP_PROJECT_ID``.
+        exclude_patterns: Additional glob patterns to exclude from transfer.
+            ``deployment.json`` and ``wmoid.txt`` are always excluded.
+        log_file: Optional local file path where LFTP logs operations.
+        dry_run: If ``True``, simulate the upload without transferring files.
+
+    Raises:
+        ImportError: If ``esdglider[gcp]`` dependencies are not installed.
+        FileNotFoundError: If ``local_dir`` contains no ``*.nc`` files.
+        ValueError: If LFTP arguments are unsafe or LFTP exits non-zero.
     """
     try:
         from esdglider.gcp import access_secret_version
@@ -1779,20 +1769,21 @@ def sync_to_ngdac(
         ) from exc
 
     _log.info(
-        "Preparing sync to IOOS NGDAC (%s) for user %s", 
-        host, 
-        username
+        "Preparing sync to IOOS NGDAC (%s) for user %s",
+        host,
+        username,
     )
 
     # Get the file ID, which is also the remote directory path
-    nc0 = next(Path(local_dir).glob("*.nc"), None)    
+    nc0 = next(Path(local_dir).glob("*.nc"), None)
     if nc0 is None:
         raise FileNotFoundError(f"No NetCDF files found in {local_dir}")
     with xr.open_dataset(nc0) as ds:
         remote_dir = ds.attrs["id"]
     _log.debug("remote_dir: %s", remote_dir)
 
-    combined_excludes = {"deployment.json"}
+    # Always protect IOOS-managed deployment metadata files
+    combined_excludes = {"deployment.json", "wmoid.txt"}
     if exclude_patterns:
         if isinstance(exclude_patterns, str):
             combined_excludes.add(exclude_patterns)
@@ -1817,6 +1808,16 @@ def sync_to_ngdac(
     )
 
 
+def _validate_lftp_arg(name: str, value: str) -> str:
+    """Validate a string before interpolating it into a double-quoted LFTP script."""
+    forbidden = ('"', "\n", "\r", "\x00", ";")
+    if any(ch in value for ch in forbidden):
+        raise ValueError(
+            f"Unsafe character in LFTP parameter '{name}': {value!r}"
+        )
+    return value
+
+
 def sync_directory_to_ftp(
     local_dir: str | Path,
     remote_dir: str | Path,
@@ -1833,49 +1834,35 @@ def sync_directory_to_ftp(
     timeout: int = 30,
     max_retries: int = 3,
 ) -> None:
-    """
-    Mirror a local directory to a remote FTPS server using LFTP.
+    """Upload a local directory to a remote FTPS server using LFTP (append-only).
 
-    Uploads new and modified files, removes remote files missing locally,
-    preserves excluded patterns, and passes passwords securely through the
-    LFTP_PASSWORD environment variable.
+    Uploads new and modified files without deleting remote files that are
+    absent locally (``--delete`` is intentionally omitted to prevent an
+    incomplete local directory from wiping remote archives or server-managed
+    metadata). Passes credentials through the ``LFTP_PASSWORD`` environment
+    variable.
 
-    Parameters
-    ----------
-    local_dir : str | Path
-        The local directory path to synchronize.
-    remote_dir : str | Path
-        The target directory path on the remote FTP server.
-    host : str
-        The FTP server hostname or IP address.
-    username : str
-        The FTP account username.
-    password : str
-        The FTP account password.
-    exclude_patterns : list[str] | str | None, optional
-        Glob patterns to ignore and protect from remote deletion (default is None).
-    log_file : str | Path | None, optional
-        Local file path where LFTP will log operations (default is None).
-    dry_run : bool, optional
-        Whether to simulate the mirror without transferring/deleting files
-        (default is False).
-    ssl_force : bool, optional
-        Whether to enforce FTP over TLS (default is True).
-    ssl_protect_data : bool, optional
-        Whether to encrypt the data channel (default is True).
-    parallel : int, optional
-        Number of parallel file transfers (default is 1).
-    timeout : int, optional
-        Connection and network timeout in seconds (default is 30).
-    max_retries : int, optional
-        Maximum number of connection retry attempts (default is 3).
+    Args:
+        local_dir: Local directory path to upload from.
+        remote_dir: Target directory path on the remote FTPS server.
+        host: FTP server hostname or IP address.
+        username: FTP account username.
+        password: FTP account password.
+        exclude_patterns: Glob pattern(s) to exclude from transfer.
+        log_file: Optional local file path where LFTP writes transfer logs.
+        dry_run: If ``True``, simulate the upload without transferring files.
+        ssl_force: Whether to enforce FTP over TLS. Defaults to ``True``.
+        ssl_protect_data: Whether to encrypt the data channel. Defaults to
+            ``True``.
+        parallel: Number of parallel file transfers. Defaults to ``1``.
+        timeout: Connection and network timeout in seconds. Defaults to ``30``.
+        max_retries: Maximum number of connection retries. Defaults to ``3``.
 
-    Raises
-    ------
-    FileNotFoundError
-        If LFTP is not installed or the local directory does not exist.
-    ValueError
-        If the LFTP command exits with a non-zero exit code.
+    Raises:
+        FileNotFoundError: If ``lftp`` is not installed or ``local_dir`` does
+            not exist.
+        ValueError: If any interpolated LFTP argument contains unsafe
+            characters or if ``lftp`` exits with a non-zero status code.
     """
     if not shutil.which("lftp"):
         _log.error("The 'lftp' binary was not found in PATH.")
@@ -1886,7 +1873,10 @@ def sync_directory_to_ftp(
         _log.error("Local directory does not exist: %s", local_path)
         raise FileNotFoundError(f"Local directory does not exist: {local_path}")
 
-    remote_path = Path(remote_dir).as_posix()
+    remote_path = _validate_lftp_arg("remote_dir", Path(remote_dir).as_posix())
+    safe_local = _validate_lftp_arg("local_dir", local_path.as_posix())
+    safe_host = _validate_lftp_arg("host", host)
+    safe_user = _validate_lftp_arg("username", username)
 
     if exclude_patterns is None:
         patterns: list[str] = []
@@ -1895,10 +1885,10 @@ def sync_directory_to_ftp(
     else:
         patterns = list(exclude_patterns)
 
+    # Strictly additive upload: intentionally omit '--delete' so remote files
+    # (historical profiles, deployment.json, wmoid.txt) are never deleted.
     mirror_opts = [
         "--reverse",
-        "--delete",
-        # "--only-newer",
         "--ignore-time",
         "--verbose",
     ]
@@ -1909,12 +1899,14 @@ def sync_directory_to_ftp(
     if parallel > 1:
         mirror_opts.append(f"--parallel={parallel}")
     for pat in patterns:
-        mirror_opts.append(f'--exclude-glob "{pat}"')
+        safe_pat = _validate_lftp_arg("exclude_patterns", pat)
+        mirror_opts.append(f'--exclude-glob "{safe_pat}"')
 
     if log_file:
         resolved_log = Path(log_file).expanduser().resolve()
         resolved_log.parent.mkdir(parents=True, exist_ok=True)
-        mirror_opts.append(f'--log="{resolved_log.as_posix()}"')
+        safe_log = _validate_lftp_arg("log_file", resolved_log.as_posix())
+        mirror_opts.append(f'--log="{safe_log}"')
 
     mirror_flags = " ".join(mirror_opts)
     ssl_force_str = "true" if ssl_force else "false"
@@ -1928,9 +1920,9 @@ def sync_directory_to_ftp(
     set ftp:ssl-force {ssl_force_str}
     set ftp:ssl-protect-data {ssl_data_str}
 
-    open -u "{username}" --env-password "{host}"
+    open -u "{safe_user}" --env-password "{safe_host}"
 
-    mirror {mirror_flags} "{local_path.as_posix()}" "{remote_path}"
+    mirror {mirror_flags} "{safe_local}" "{remote_path}"
 
     quit
     """
@@ -1938,7 +1930,7 @@ def sync_directory_to_ftp(
     env = dict(os.environ, LFTP_PASSWORD=password)
 
     _log.info(
-        "Starting LFTP mirror from %s to %s:%s (dry_run=%s)",
+        "Starting append-only LFTP upload from %s to %s:%s (dry_run=%s)",
         local_path,
         host,
         remote_path,
@@ -1959,7 +1951,7 @@ def sync_directory_to_ftp(
         _log.error("Error syncing via LFTP to %s: %s", host, retcode.stderr)
         raise ValueError(f"Unsuccessful LFTP sync with {host}: {retcode.stderr.strip()}")
 
-    _log.info("Successfully completed LFTP mirror to %s.", host)
+    _log.info("Successfully completed append-only LFTP upload to %s.", host)
     if retcode.stdout:
         for line in retcode.stdout.strip().splitlines():
             _log.info("LFTP: %s", line)
