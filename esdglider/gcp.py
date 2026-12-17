@@ -130,13 +130,12 @@ def sync_directory_to_gcs(
     local_dir: str | Path,
     bucket_name: str,
     gcs_prefix: str,
-    delete: bool = False,
 ) -> None:
     """Sync files from a local directory to a GCS bucket using content-aware rules.
 
-    Treats the GCS bucket prefix as an append-only archive by default
-    (``delete=False``) and compares each local file against existing GCS
-    objects using both CRC32c checksum and byte size to prevent silent data
+    Treats the GCS bucket prefix as an append-only archive (existing GCS
+    objects are never deleted) and compares each local file against existing
+    GCS objects using both CRC32c checksum and byte size to prevent silent data
     loss or corruption while still allowing completed re-transmissions to
     replace earlier partial files.
 
@@ -155,20 +154,17 @@ def sync_directory_to_gcs(
         local_dir: Local directory source to sync from.
         bucket_name: Target GCS bucket name.
         gcs_prefix: Target object prefix inside the GCS bucket.
-        delete: If ``True``, deletes objects under ``gcs_prefix`` that do not
-            exist in ``local_dir``. Defaults to ``False`` (append-only).
     """
     local_dir = Path(local_dir)
     storage_client = storage.Client()
     bucket = storage_client.bucket(bucket_name)
 
     _log.info(
-        "Synchronizing local directory '%s' to GCS bucket '%s', "
-        "with prefix '%s', and with delete as '%s'",
+        "Synchronizing local directory '%s' to GCS bucket '%s' with prefix '%s' "
+        "(append-only)",
         local_dir,
         bucket_name,
         gcs_prefix,
-        delete,
     )
 
     prefix_str = PurePosixPath(gcs_prefix).as_posix() if gcs_prefix else ""
@@ -179,14 +175,11 @@ def sync_directory_to_gcs(
     _log.debug("Fetching existing GCS objects under gs://%s/%s", bucket_name, list_prefix)
     existing_blobs = {blob.name: blob for blob in bucket.list_blobs(prefix=list_prefix)}
 
-    local_blob_names = set()
-
     # Iterate through local files and apply the 4-case content-aware policy.
     for file_path in local_dir.rglob("*"):
         if file_path.is_file():
             relative_path = file_path.relative_to(local_dir)
             blob_name = (PurePosixPath(prefix_str) / relative_path.as_posix()).as_posix()
-            local_blob_names.add(blob_name)
 
             existing_blob = existing_blobs.get(blob_name)
 
@@ -243,13 +236,6 @@ def sync_directory_to_gcs(
                     gcs_size,
                     existing_blob.crc32c,
                 )
-
-    # Delete unmatched destination objects only when explicitly opted in.
-    if delete:
-        for blob_name, blob in existing_blobs.items():
-            if blob_name not in local_blob_names:
-                _log.info("Deleting unmatched GCS blob: gs://%s/%s", bucket_name, blob_name)
-                blob.delete()
 
 
 def log_and_raise_shell_errors(command_name: str):

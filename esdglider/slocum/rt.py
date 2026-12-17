@@ -26,8 +26,7 @@ def sync_sfmc_deployment(
     Downloads ``from-glider`` files into an ephemeral temporary directory so
     each run is stateless (no persistent local ``~/sfmc`` mirror is kept),
     copies new cache files into ``cache_path``, and uploads binary files to GCS
-    in append-only mode (``delete=False``) using content-aware CRC32c/size
-    conflict resolution.
+    in append-only mode using content-aware CRC32c/size conflict resolution.
 
     Args:
         deployment_name: Unique identifier for the deployment
@@ -135,7 +134,6 @@ def sync_sfmc_deployment(
             local_path=sfmc_local_path,
             bucket_name=bucket_name,
             gcs_prefix=bucket_stbd_prefix,
-            rsync_delete=False,
         )
 
 
@@ -146,7 +144,6 @@ def _stage_and_sync_to_gcs(
     local_path: str | Path,
     bucket_name: str,
     gcs_prefix: str,
-    rsync_delete: bool = False,
 ) -> None:
     """Move matching files into a staging subdirectory and sync to GCS.
 
@@ -158,8 +155,6 @@ def _stage_and_sync_to_gcs(
         local_path: Directory containing downloaded SFMC files.
         bucket_name: Target GCS bucket name.
         gcs_prefix: Target object prefix within the GCS bucket.
-        rsync_delete: If ``True``, deletes unmatched files at the GCS
-            destination. Defaults to ``False`` (append-only).
     """
     base_path = Path(local_path).expanduser().resolve()
     pattern = re.compile(ext_regex)
@@ -184,7 +179,6 @@ def _stage_and_sync_to_gcs(
             local_dir=subdir_path,
             bucket_name=bucket_name,
             gcs_prefix=gcs_prefix,
-            delete=rsync_delete,
         )
     else:
         _log.info("No %s files found to process.", subdir_name)
