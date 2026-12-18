@@ -2,6 +2,7 @@
 Functions for interacting with GCP (Fail-Fast Architecture)
 """
 
+import base64
 import logging
 import os
 import shutil
@@ -106,76 +107,135 @@ def access_secret_version(
     return response.payload.data.decode("UTF-8")
 
 
+def _compute_file_crc32c(file_path: Path) -> str:
+    """Compute the base64-encoded CRC32c checksum of a local file.
+
+    Matches the format stored in ``google.cloud.storage.Blob.crc32c``
+    (base64-encoded 4-byte big-endian digest).
+
+    Args:
+        file_path: Path to the local file to checksum.
+
+    Returns:
+        Base64-encoded CRC32c checksum string.
+    """
+    checksum = google_crc32c.Checksum()
+    with file_path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            checksum.update(chunk)
+    return base64.b64encode(checksum.digest()).decode("ascii")
+
+
 def sync_directory_to_gcs(
-    local_dir: Path,
+    local_dir: str | Path,
     bucket_name: str,
     gcs_prefix: str,
-    delete: bool = True,
-):
-    """
-    Uploads files from a local directory to a GCS bucket using native Python SDK.
-    Only uploads files if they do not already exist at the destination prefix.
-    If specified, will sync directories, 
-    i.e., delete files in the GCS bucket that do not exist locally.
-    
-    Parameters
-    ----------
-    local_dir : Path
-        Local directory source to sync from.
-    bucket_name : str
-        Target GCS bucket name.
-    gcs_prefix : str
-        Target object prefix inside the GCS bucket.
-    delete : bool, optional
-        If True, deletes objects under the GCS prefix that do not exist in local_dir.
-        Defaults to True.
+) -> None:
+    """Sync files from a local directory to a GCS bucket using content-aware rules.
 
-    Returns
-    -------
-    None
+    Treats the GCS bucket prefix as an append-only archive (existing GCS
+    objects are never deleted) and compares each local file against existing
+    GCS objects using both CRC32c checksum and byte size to prevent silent data
+    loss or corruption while still allowing completed re-transmissions to
+    replace earlier partial files.
+
+    Conflict resolution policy for each local file:
+        1. **Not in GCS:** Upload the new file.
+        2. **In GCS with identical CRC32c:** Skip (no-op; identical content).
+        3. **In GCS with different CRC32c and ``local_size > gcs_size``:**
+           Upload to update the GCS object and log at ``INFO`` level (handles
+           partial telemetry files that later finish transmitting).
+        4. **In GCS with different CRC32c and ``local_size <= gcs_size``:**
+           Keep the existing GCS object untouched and log a ``WARNING``
+           (protects against upstream truncation, corruption, or unexpected
+           content collisions).
+
+    Args:
+        local_dir: Local directory source to sync from.
+        bucket_name: Target GCS bucket name.
+        gcs_prefix: Target object prefix inside the GCS bucket.
     """
+    local_dir = Path(local_dir)
     storage_client = storage.Client()
     bucket = storage_client.bucket(bucket_name)
 
     _log.info(
-        "Synchronizing local directory '%s' to GCS bucket '%s', "
-        + "with prefix '%s', and with delete as '%s'",
+        "Synchronizing local directory '%s' to GCS bucket '%s' with prefix '%s' "
+        "(append-only)",
         local_dir,
         bucket_name,
         gcs_prefix,
-        delete,
     )
 
     prefix_str = PurePosixPath(gcs_prefix).as_posix() if gcs_prefix else ""
     list_prefix = f"{prefix_str}/" if prefix_str and not prefix_str.endswith("/") else prefix_str
 
-    # Fetch existing blobs once to avoid making an API call per local file
-    _log.debug(f"Fetching existing GCS objects under gs://{bucket_name}/{list_prefix}")
+    # Fetch existing blobs once (includes size and crc32c metadata) to avoid
+    # making a separate metadata API call per local file.
+    _log.debug("Fetching existing GCS objects under gs://%s/%s", bucket_name, list_prefix)
     existing_blobs = {blob.name: blob for blob in bucket.list_blobs(prefix=list_prefix)}
 
-    local_blob_names = set()
-
-    # Iterate through local files
+    # Iterate through local files and apply the 4-case content-aware policy.
     for file_path in local_dir.rglob("*"):
         if file_path.is_file():
             relative_path = file_path.relative_to(local_dir)
             blob_name = (PurePosixPath(prefix_str) / relative_path.as_posix()).as_posix()
-            local_blob_names.add(blob_name)
 
-            # Check if file already exists in GCS destination
-            if blob_name in existing_blobs:
-                _log.debug(f"Skipping {file_path.name}; gs://{bucket_name}/{blob_name} already exists.")
-            else:
+            existing_blob = existing_blobs.get(blob_name)
+
+            # Case 1: Object does not exist in GCS yet -> upload new file.
+            if existing_blob is None:
                 blob = bucket.blob(blob_name)
-                _log.info(f"Uploading {file_path} to gs://{bucket_name}/{blob_name}")
-                blob.upload_from_filename(file_path)
+                _log.info("Uploading %s to gs://%s/%s", file_path, bucket_name, blob_name)
+                blob.upload_from_filename(file_path, checksum="crc32c")
+                continue
 
-    # Delete unmatched destination objects if delete=True
-    if delete:
-        for blob_name, blob in existing_blobs.items():
-            if blob_name not in local_blob_names:
-                _log.info(f"Deleting unmatched GCS blob: gs://{bucket_name}/{blob_name}")
-                blob.delete()
+            local_crc32c = _compute_file_crc32c(file_path)
+
+            # Case 2: Identical content (matching CRC32c) -> skip.
+            if existing_blob.crc32c is not None and local_crc32c == existing_blob.crc32c:
+                _log.debug(
+                    "Skipping %s; gs://%s/%s already exists with matching CRC32c.",
+                    file_path.name,
+                    bucket_name,
+                    blob_name,
+                )
+                continue
+
+            local_size = file_path.stat().st_size
+            gcs_size = existing_blob.size or 0
+
+            # Case 3: Different content and local file is strictly larger ->
+            # update GCS (e.g., partial telemetry segment completed on SFMC).
+            if local_size > gcs_size:
+                blob = bucket.blob(blob_name)
+                _log.info(
+                    "Updating gs://%s/%s from %s: content changed and size grew "
+                    "(%d -> %d bytes, CRC32c %s -> %s).",
+                    bucket_name,
+                    blob_name,
+                    file_path,
+                    gcs_size,
+                    local_size,
+                    existing_blob.crc32c,
+                    local_crc32c,
+                )
+                blob.upload_from_filename(file_path, checksum="crc32c")
+            # Case 4: Different content and local file is smaller or equal ->
+            # preserve existing GCS object and warn for human review.
+            else:
+                _log.warning(
+                    "Conflict for gs://%s/%s: local file %s differs from GCS "
+                    "but is not larger (local=%d bytes, crc32c=%s; "
+                    "gcs=%d bytes, crc32c=%s). Keeping existing GCS object.",
+                    bucket_name,
+                    blob_name,
+                    file_path.name,
+                    local_size,
+                    local_crc32c,
+                    gcs_size,
+                    existing_blob.crc32c,
+                )
 
 
 def log_and_raise_shell_errors(command_name: str):

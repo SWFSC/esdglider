@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import zipfile
 from datetime import datetime
 from importlib import metadata
 from pathlib import Path
@@ -44,6 +45,23 @@ MAXGAP_SECONDS: float
 BIN_SIZES = [1, 5]
 DEPTH_MAX = 1200.1
 MAXGAP_SECONDS = 60
+
+
+def _promote_file(src: str | Path, dst: str | Path) -> str:
+    """Copy a staged output file to its final destination without pre-deleting.
+
+    Args:
+        src: Path to the finished file inside a temporary staging directory.
+        dst: Final destination file path (parent directories are created if
+            missing).
+
+    Returns:
+        Final destination path as a string.
+    """
+    dst_path = Path(dst)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst_path)
+    return str(dst_path)
 
 
 def generate_timeseries(
@@ -174,13 +192,9 @@ def generate_timeseries(
                 "netcdf_variables for sci_use_m_depth"
             )
 
-    # If writing any, remove plots
     if write_raw or write_eng or write_sci:
         # Check which dbdreader backend is being used
         utils.check_dbdreader_c_extension()
-
-        # If writing any new files, remove plots
-        utils.rmtree(glider_paths["plotdir"])
 
     # --------------------------------------------
     # Raw
@@ -192,80 +206,81 @@ def generate_timeseries(
     prof_summ_path = glider_paths["profsummpath"]
 
     if write_raw:
-        # Remove relevant files
-        _clear_raw_ts(glider_paths, mode)
-
-        # Make directories, if necessary
-        utils.makedirs_pass(rawdir)
-        utils.makedirs_pass(ancdir)
-
         _log.info("Generating raw nc")
         raw_yaml_list = [
-            deploymentyaml, 
-            paths.get_path_yaml_slocum_vars("raw")
+            deploymentyaml,
+            paths.get_path_yaml_slocum_vars("raw"),
         ]
 
-        outname_tsraw = core.binary_to_raw_timeseries(
-            glider_paths["binarydir"],
-            glider_paths["cacdir"],
-            rawdir,
-            raw_yaml_list, 
-            search=binary_search,
-            include_source=True,
-            fnamesuffix=f"-{mode}-raw",
-            prof_depth_var=prof_depth_var,
-            prof_args=prof_args,
-        )
+        with tempfile.TemporaryDirectory(prefix="esdglider-raw-") as stage_dir:
+            staged_raw = core.binary_to_raw_timeseries(
+                glider_paths["binarydir"],
+                glider_paths["cacdir"],
+                stage_dir,
+                raw_yaml_list,
+                search=binary_search,
+                include_source=True,
+                fnamesuffix=f"-{mode}-raw",
+                prof_depth_var=prof_depth_var,
+                prof_args=prof_args,
+            )
 
-        _log.info("Post-processing raw timeseries: %s", outname_tsraw)
-        tsraw = xr.load_dataset(outname_tsraw)
+            _log.info("Post-processing raw timeseries: %s", staged_raw)
+            tsraw = xr.load_dataset(staged_raw)
 
-        # Attributes
-        processing_level_l0 = (
-            "Raw Slocum glider time-series dataset from the native "
-            "data file format. "
-            "Level 0 (L0) processed data timeseries; no corrections, "
-            "data screening, or quality control provided."
-        )
-        tsraw = postproc_attrs(
-            tsraw, 
-            mode, 
-            file_info=file_info,
-            start_date=start_date, 
-            processing_level=processing_level_l0,
-        )
+            # Attributes
+            processing_level_l0 = (
+                "Raw Slocum glider time-series dataset from the native "
+                "data file format. "
+                "Level 0 (L0) processed data timeseries; no corrections, "
+                "data screening, or quality control provided."
+            )
+            tsraw = postproc_attrs(
+                tsraw,
+                mode,
+                file_info=file_info,
+                start_date=start_date,
+                processing_level=processing_level_l0,
+            )
 
-        tsraw.to_netcdf(
-            outname_tsraw, 
-            mode="w", 
-            encoding={'time': core.TIME_ENCODING}, 
-        )
+            tsraw.to_netcdf(
+                staged_raw,
+                mode="w",
+                encoding={"time": core.TIME_ENCODING},
+            )
 
-        # Save profile summary, get profile index attributes
-        _log.info("Writing profile summary CSV to %s", prof_summ_path)
-        prof_summ = prof.calc_profile_summary(tsraw, prof_depth_var)
-        prof_summ.to_csv(prof_summ_path, index=False)
-        num_dives = np.count_nonzero(prof_summ.profile_direction.values == 1)
-        _log.info("Deployment %s performed %s dives", deployment_name, num_dives)
+            # Calculate profile summary and run sanity checks before promoting
+            staged_prof_summ = Path(stage_dir) / Path(prof_summ_path).name
+            prof_summ = prof.calc_profile_summary(tsraw, prof_depth_var)
+            prof_summ.to_csv(staged_prof_summ, index=False)
+            num_dives = np.count_nonzero(prof_summ.profile_direction.values == 1)
+            _log.info("Deployment %s performed %s dives", deployment_name, num_dives)
 
-        prof_index_attrs = tsraw["profile_index"].attrs
+            prof_index_attrs = dict(tsraw["profile_index"].attrs)
 
-        # Profile and depth sanity checks
-        _log.info("raw timeseries checks")
-        _log.info("Running profile checks on profile depth var, '%s'", prof_depth_var)
-        prof.check_profiles(prof_summ)
+            _log.info("raw timeseries checks")
+            _log.info("Running profile checks on profile depth var, '%s'", prof_depth_var)
+            prof.check_profiles(prof_summ)
 
-        _log.info("Running profile checks on other depth var, '%s'", other_depth_var)
-        prof_summ2 = prof.calc_profile_summary(tsraw, other_depth_var)
-        prof.check_profiles(prof_summ2)
+            _log.info("Running profile checks on other depth var, '%s'", other_depth_var)
+            prof_summ2 = prof.calc_profile_summary(tsraw, other_depth_var)
+            prof.check_profiles(prof_summ2)
 
-        utils.check_depth(tsraw["m_depth"], tsraw["depth_ctd"])
+            utils.check_depth(tsraw["m_depth"], tsraw["depth_ctd"])
+
+            # Promote staged outputs only after all generation & checks succeed
+            outname_tsraw = _promote_file(
+                staged_raw,
+                Path(rawdir) / Path(staged_raw).name,
+            )
+            _log.info("Writing profile summary CSV to %s", prof_summ_path)
+            _promote_file(staged_prof_summ, prof_summ_path)
 
     else:
         _log.info("Not writing raw nc. Looking for pre-existing files")
         # Get profile summary
         prof_summ_path = glider_paths["profsummpath"]
-        try: 
+        try:
             prof_summ = pd.read_csv(
                 glider_paths["profsummpath"],
                 parse_dates=["start_time", "end_time"],
@@ -278,12 +293,11 @@ def generate_timeseries(
         try:
             with xr.open_dataset(outname_tsraw) as tsraw:
                 _log.debug("Opened existing raw nc file: %s", outname_tsraw)
-                prof_index_attrs = tsraw["profile_index"].attrs
+                prof_index_attrs = dict(tsraw["profile_index"].attrs)
         except FileNotFoundError:
             _log.error("The raw nc file not found: %s", outname_tsraw)
             raise FileNotFoundError(f"File not found: {outname_tsraw}")
 
-    prof_index_attrs = tsraw["profile_index"].attrs
     prof_index_attrs["sources"] += ", from raw dataset"
 
 
@@ -291,136 +305,136 @@ def generate_timeseries(
     # Eng Timeseries
 
     if write_eng:
-        # Remove relevant files
-        _clear_eng_ts(glider_paths)
-
-        # Make directories, if necessary
-        utils.makedirs_pass(tsdir)
-
         # Engineering - uses m_depth as time base
         _log.info("Generating engineering timeseries")
-        outname_tseng = pgslocum.binary_to_timeseries(
-            glider_paths["binarydir"],
-            glider_paths["cacdir"],
-            tsdir,
-            [deploymentyaml, paths.get_path_yaml_slocum_vars("eng")],
-            search=binary_search,
-            fnamesuffix=f"-{mode}-eng",
-            time_base="m_depth",
-            profile_filt_time=None,  # type: ignore
-            maxgap=maxgap,
-        )
-
-        _log.info(f"Post-processing engineering timeseries: {outname_tseng}")
-        tseng = xr.load_dataset(outname_tseng)
-        tseng = postproc_tsl1_eng(
-            tseng, 
-            mode, 
-            maxgap, 
-            file_info=file_info,
-            start_date=start_date, 
-            prof_summ=prof_summ,
-            prof_index_attrs=prof_index_attrs,
-        )
-        pgutils._save_dataset(
-            tseng,
-            outname_tseng, 
-            deployment, 
-            mode='w',
-            encoding={'time': core.TIME_ENCODING},
-        )
-        del tseng
-
-    # --------------------------------------------
-    # Sci Timeseries
-    if write_sci:
-        # Remove relevant files
-        _clear_sci_ts(glider_paths, mode)
-
-        # Make directories, if necessary
-        utils.makedirs_pass(tsdir)
-
-        if sci_use_m_depth: 
-            _log.info("Generating science timeseries, via raw_to_sci_timeseries")
-            with tempfile.TemporaryDirectory() as temp_dir:
-                _log.info("Creating temporary raw timeseries in %s", temp_dir)
-                outname_temp = core.binary_to_raw_timeseries(
-                    glider_paths["binarydir"],
-                    glider_paths["cacdir"],
-                    temp_dir,
-                    deploymentyaml, 
-                    search=binary_search,
-                    fnamesuffix="-temp",
-                    pressure_var="pressure", 
-                    prof_depth_var=None,
-                )
-
-                _log.info("Processing raw timeseries to science timeseries")
-                outname_tssci = core.raw_to_sci_timeseries(
-                    outname_temp,
-                    tsdir,
-                    deploymentyaml,
-                    fnamesuffix=f"-{mode}-sci",
-                    maxgap=maxgap,
-                )
-            drop_vars = None
-
-        else:            
-            time_base_var = "sci_water_pressure"
-            _log.info(
-                "Generating science timeseries, "
-                + "via pyglider with %s as time_base sensor", 
-                time_base_var
-            )
-            outname_tssci = pgslocum.binary_to_timeseries(
+        with tempfile.TemporaryDirectory(prefix="esdglider-eng-") as stage_dir:
+            staged_eng = pgslocum.binary_to_timeseries(
                 glider_paths["binarydir"],
                 glider_paths["cacdir"],
-                tsdir,
-                deploymentyaml,
+                stage_dir,
+                [deploymentyaml, paths.get_path_yaml_slocum_vars("eng")],
                 search=binary_search,
-                fnamesuffix=f"-{mode}-sci",
-                time_base=time_base_var,
+                fnamesuffix=f"-{mode}-eng",
+                time_base="m_depth",
                 profile_filt_time=None,  # type: ignore
                 maxgap=maxgap,
             )
 
-            # Drop rows in science where pressure is nan, because:
-            #   1) in principle there should be no depth if pressure is nan
-            #   2) pyglider does a 'zero screen'
-            #   3) nan pressure values all appear to be at the surface,
-            #       and often have weird associated values
-            drop_vars = ["pressure"]
-
-        _log.info("Post-processing science timeseries: %s", outname_tssci)
-        tssci = xr.load_dataset(outname_tssci)
-        tssci = postproc_tsl1_sci(
-            tssci, 
-            mode, 
-            maxgap, 
-            sci_use_m_depth=sci_use_m_depth,
-            file_info=file_info,
-            start_date=start_date, 
-            drop_vars=drop_vars, 
-            prof_summ=prof_summ,
-            prof_index_attrs=prof_index_attrs,
-        )
-        pgutils._save_dataset(
-            tssci,
-            outname_tssci, 
-            deployment, 
-            mode='w',
-            encoding={'time': core.TIME_ENCODING},
-        )        
-        del tssci
-
-        if run_qc:
-            _log.debug("Creating qc variables for science netCDF files")
-            qartod.run_qartod_qc(
-                input_file=outname_tssci,
-                output_file=outname_tssci,
-                overwrite_qc=True
+            _log.info("Post-processing engineering timeseries: %s", staged_eng)
+            tseng = xr.load_dataset(staged_eng)
+            tseng = postproc_tsl1_eng(
+                tseng,
+                mode,
+                maxgap,
+                file_info=file_info,
+                start_date=start_date,
+                prof_summ=prof_summ,
+                prof_index_attrs=prof_index_attrs,
             )
-            _log.info("Completed QARTOD QC workflow for science timeseries")
+            pgutils._save_dataset(
+                tseng,
+                staged_eng,
+                deployment,
+                mode="w",
+                encoding={"time": core.TIME_ENCODING},
+            )
+            del tseng
+
+            outname_tseng = _promote_file(
+                staged_eng,
+                Path(tsdir) / Path(staged_eng).name,
+            )
+
+    # --------------------------------------------
+    # Sci Timeseries
+    if write_sci:
+        with tempfile.TemporaryDirectory(prefix="esdglider-sci-") as stage_dir:
+            if sci_use_m_depth:
+                _log.info("Generating science timeseries, via raw_to_sci_timeseries")
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    _log.info("Creating temporary raw timeseries in %s", temp_dir)
+                    outname_temp = core.binary_to_raw_timeseries(
+                        glider_paths["binarydir"],
+                        glider_paths["cacdir"],
+                        temp_dir,
+                        deploymentyaml,
+                        search=binary_search,
+                        fnamesuffix="-temp",
+                        pressure_var="pressure",
+                        prof_depth_var=None,
+                    )
+
+                    _log.info("Processing raw timeseries to science timeseries")
+                    staged_sci = core.raw_to_sci_timeseries(
+                        outname_temp,
+                        stage_dir,
+                        deploymentyaml,
+                        fnamesuffix=f"-{mode}-sci",
+                        maxgap=maxgap,
+                    )
+                drop_vars = None
+
+            else:
+                time_base_var = "sci_water_pressure"
+                _log.info(
+                    "Generating science timeseries, "
+                    "via pyglider with %s as time_base sensor",
+                    time_base_var,
+                )
+                staged_sci = pgslocum.binary_to_timeseries(
+                    glider_paths["binarydir"],
+                    glider_paths["cacdir"],
+                    stage_dir,
+                    deploymentyaml,
+                    search=binary_search,
+                    fnamesuffix=f"-{mode}-sci",
+                    time_base=time_base_var,
+                    profile_filt_time=None,  # type: ignore
+                    maxgap=maxgap,
+                )
+
+                # Drop rows in science where pressure is nan, because:
+                #   1) in principle there should be no depth if pressure is nan
+                #   2) pyglider does a 'zero screen'
+                #   3) nan pressure values all appear to be at the surface,
+                #       and often have weird associated values
+                drop_vars = ["pressure"]
+
+            _log.info("Post-processing science timeseries: %s", staged_sci)
+            tssci = xr.load_dataset(staged_sci)
+            tssci = postproc_tsl1_sci(
+                tssci,
+                mode,
+                maxgap,
+                sci_use_m_depth=sci_use_m_depth,
+                file_info=file_info,
+                start_date=start_date,
+                drop_vars=drop_vars,
+                prof_summ=prof_summ,
+                prof_index_attrs=prof_index_attrs,
+            )
+            pgutils._save_dataset(
+                tssci,
+                staged_sci,
+                deployment,
+                mode="w",
+                encoding={"time": core.TIME_ENCODING},
+            )
+            del tssci
+
+            if run_qc:
+                _log.debug("Creating qc variables for science netCDF files")
+                qartod.run_qartod_qc(
+                    input_file=staged_sci,
+                    output_file=staged_sci,
+                    overwrite_qc=True,
+                )
+                _log.info("Completed QARTOD QC workflow for science timeseries")
+
+            outname_tssci = _promote_file(
+                staged_sci,
+                Path(tsdir) / Path(staged_sci).name,
+            )
 
 
     # --------------------------------------------
@@ -472,63 +486,6 @@ def generate_timeseries(
         "outname_tseng": outname_tseng,
         "outname_tssci": outname_tssci,
     }
-
-
-def _clear_raw_ts(glider_paths: dict, mode: str):
-    """
-    Remove (purge) relevant files if rewriting the raw timeseries
-    Returns nothing
-    """
-    utils.rmtree(glider_paths["ngdacdir"])
-    utils.rmtree(glider_paths["plotdir"])
-
-    for dir_key in ["rawdir", "ancillarydir"]:
-        dir = Path(glider_paths[dir_key])
-        regex = f"*-{mode}-*"
-        _log.debug("Removing files with regex %s from directory: %s", regex, dir)
-
-        matching_files = [str(f) for f in dir.glob(regex) if f.is_file()]
-        for f in matching_files:
-            utils.remove_file(f)
-
-
-def _clear_eng_ts(glider_paths: dict):
-    """
-    Remove (purge) relevant files if rewriting the engineering timeseries
-    Returns nothing
-    """
-    utils.rmtree(glider_paths["plotdir"])
-    utils.remove_file(glider_paths["tsengpath"])
-
-
-def _clear_sci_ts(glider_paths: dict, mode: str):
-    """
-    Remove (purge) relevant files if rewriting the science timeseries
-    Returns nothing
-    """
-    utils.rmtree(glider_paths["ngdacdir"])
-    utils.rmtree(glider_paths["plotdir"])
-
-    utils.remove_file(glider_paths["tsscipath"])
-
-    for dir_key in ["griddir"]:
-        dir = Path(glider_paths[dir_key])
-        regex = f"*-{mode}-*"
-        _log.debug("Removing files with regex %s from directory: %s", regex, dir)
-
-        matching_files = [str(f) for f in dir.glob(regex) if f.is_file()]
-        for f in matching_files:
-            utils.remove_file(f)
-
-    # Clear imagery timeseries and echoview files, if they exist
-    imgcsv = paths.get_helper_path_imgcsv(
-        glider_paths["deployment_name"], 
-        glider_paths["ancillarydir"]
-    )
-    utils.remove_file(imgcsv)
-    
-    echoview_path = paths.get_helper_path_echoview(glider_paths["ancillarydir"])
-    utils.rmtree(echoview_path)
 
 
 def postproc_attrs(
@@ -989,14 +946,14 @@ def generate_gridded(
         A dictionary containing the paths to the gridded netCDF files.
     """
     
-    if BIN_SIZES != [1, 5]:
+    if bin_sizes != [1, 5]:
         _log.warning(
-            "The bin_size variable is not the default [1, 5]. "
+            "The bin_sizes argument is not the default [1, 5]. "
             "The output paths may be different than expected."
         )
-    
-    keys_to_extract = [f"gr{i}path" for i in BIN_SIZES]
-    keys_to_return = [f"outname_gr{i}m" for i in BIN_SIZES]
+
+    keys_to_extract = [f"gr{i}path" for i in bin_sizes]
+    keys_to_return = [f"outname_gr{i}m" for i in bin_sizes]
     outname_tssci = glider_paths["tsscipath"]
     outnames = {}
 
@@ -1004,31 +961,35 @@ def generate_gridded(
         if not os.path.isfile(outname_tssci):
             _log.error("Could not find %s", outname_tssci)
             raise FileNotFoundError(f"Could not find {outname_tssci}")
-        
-        utils.rmtree(glider_paths["plotdir"])
-        for ke in keys_to_extract:
-            utils.remove_file(glider_paths[ke])
 
         _log.info("Gridding science data using given 'depth' var")
-        # outnames = _run_pyglider_gridding(outname_tssci, glider_paths)
+        with tempfile.TemporaryDirectory(prefix="esdglider-grid-") as stage_dir:
+            staged_files: list[tuple[int, str]] = []
+            for i in bin_sizes:
+                _log.info("Generating %sm gridded data", i)
+                staged_gr = pgncprocess.make_gridfiles(
+                    outname_tssci,
+                    stage_dir,
+                    glider_paths["deploymentyaml"],
+                    depth_bins=np.arange(0, depth_bin_max, i),
+                    fnamesuffix=f"-{glider_paths['mode']}-{i}m",
+                )
+                staged_files.append((i, staged_gr))
 
-        for i in bin_sizes:
-            _log.info("Generating %sm gridded data", i)
-            outname_gr = pgncprocess.make_gridfiles(
-                outname_tssci,
-                glider_paths["griddir"],
-                glider_paths["deploymentyaml"],
-                depth_bins=np.arange(0, depth_bin_max, i),
-                fnamesuffix=f"-{glider_paths['mode']}-{i}m",
-            )
-            outnames = outnames | {f"outname_gr{i}m": outname_gr}
+            # Promote all gridded files only after every bin size succeeds
+            for i, staged_gr in staged_files:
+                outname_gr = _promote_file(
+                    staged_gr,
+                    Path(glider_paths["griddir"]) / Path(staged_gr).name,
+                )
+                outnames = outnames | {f"outname_gr{i}m": outname_gr}
         _log.debug("gridded outnames %s", "; ".join(outnames))
 
     else:
         _log.info("Not writing gridded nc")
         for kr, ke in zip(keys_to_return, keys_to_extract):
             outnames |= {kr: glider_paths[ke]}
-        
+
     return outnames
 
 
@@ -1726,9 +1687,8 @@ def create_ngdac_profiles(
 
 def sync_to_ngdac(
     local_dir: str | Path,
-    # remote_dir: str | Path,
     *,
-    host: str = defaults.NGDAC_HOST, 
+    host: str = defaults.NGDAC_HOST,
     username: str = defaults.NGDAC_USER,
     secret_id: str = defaults.SECRET_ID_NGDAC,
     project_id: str = defaults.GCP_PROJECT_ID,
@@ -1736,38 +1696,29 @@ def sync_to_ngdac(
     log_file: str | Path | None = None,
     dry_run: bool = False,
 ) -> None:
-    """
-    Mirror local glider files to the IOOS NGDAC FTPS server (gliders.ioos.us).
+    """Upload local glider profile files to the IOOS NGDAC FTPS server.
 
-    Retrieves credentials from GCP Secret Manager, ensures 'deployment.json'
-    is preserved remotely, and delegates transfer to `sync_directory_to_ftp`.
+    Retrieves credentials from GCP Secret Manager, protects IOOS-managed
+    metadata files (``deployment.json`` and ``wmoid.txt``), and performs an
+    additive (non-deleting) FTPS sync via :func:`sync_directory_to_ftp`.
 
-    Parameters
-    ----------
-    local_dir : str | Path
-        The local directory path to synchronize.
-    # remote_dir : str | Path
-    #     The target directory path on the remote FTP server.
-    host : str, optional
-        The IOOS NGDAC FTP host. Defaults to `defaults.NGDAC_HOST`.
-    username : str, optional
-        The IOOS NGDAC FTP username. 
-        Defaults to `defaults.NGDAC_USER`.
-    secret_id : str, optional
-        The secret ID in Secret Manager containing the FTP password. 
-        Defaults to `defaults.SECRET_ID_NGDAC`.
-    project_id : str, optional
-        The GCP project ID containing the Secret Manager secret. 
-        Defaults to `defaults.GCP_PROJECT_ID`.
-    exclude_patterns : list[str] | str | None, optional
-        Additional glob patterns to preserve on the remote server
-        (default is None). 'deployment.json' is always preserved.
-    log_file : str | Path | None, optional
-        Local file path where LFTP will log operations.
-        If None (default), logging will be directed to the module logger.
-    dry_run : bool, optional
-        Whether to simulate the mirror without transferring or deleting files
-        (default is False).
+    Args:
+        local_dir: Local directory path containing NGDAC profile NetCDF files.
+        host: IOOS NGDAC FTPS host. Defaults to ``defaults.NGDAC_HOST``.
+        username: IOOS NGDAC FTPS username. Defaults to ``defaults.NGDAC_USER``.
+        secret_id: Secret Manager secret ID containing the FTP password.
+            Defaults to ``defaults.SECRET_ID_NGDAC``.
+        project_id: GCP project ID containing ``secret_id``. Defaults to
+            ``defaults.GCP_PROJECT_ID``.
+        exclude_patterns: Additional glob patterns to exclude from transfer.
+            ``deployment.json`` and ``wmoid.txt`` are always excluded.
+        log_file: Optional local file path where LFTP logs operations.
+        dry_run: If ``True``, simulate the upload without transferring files.
+
+    Raises:
+        ImportError: If ``esdglider[gcp]`` dependencies are not installed.
+        FileNotFoundError: If ``local_dir`` contains no ``*.nc`` files.
+        ValueError: If LFTP arguments are unsafe or LFTP exits non-zero.
     """
     try:
         from esdglider.gcp import access_secret_version
@@ -1778,20 +1729,21 @@ def sync_to_ngdac(
         ) from exc
 
     _log.info(
-        "Preparing sync to IOOS NGDAC (%s) for user %s", 
-        host, 
-        username
+        "Preparing sync to IOOS NGDAC (%s) for user %s",
+        host,
+        username,
     )
 
     # Get the file ID, which is also the remote directory path
-    nc0 = next(Path(local_dir).glob("*.nc"), None)    
+    nc0 = next(Path(local_dir).glob("*.nc"), None)
     if nc0 is None:
         raise FileNotFoundError(f"No NetCDF files found in {local_dir}")
     with xr.open_dataset(nc0) as ds:
         remote_dir = ds.attrs["id"]
     _log.debug("remote_dir: %s", remote_dir)
 
-    combined_excludes = {"deployment.json"}
+    # Always protect IOOS-managed deployment metadata files
+    combined_excludes = {"deployment.json", "wmoid.txt"}
     if exclude_patterns:
         if isinstance(exclude_patterns, str):
             combined_excludes.add(exclude_patterns)
@@ -1816,6 +1768,16 @@ def sync_to_ngdac(
     )
 
 
+def _validate_lftp_arg(name: str, value: str) -> str:
+    """Validate a string before interpolating it into a double-quoted LFTP script."""
+    forbidden = ('"', "\n", "\r", "\x00", ";")
+    if any(ch in value for ch in forbidden):
+        raise ValueError(
+            f"Unsafe character in LFTP parameter '{name}': {value!r}"
+        )
+    return value
+
+
 def sync_directory_to_ftp(
     local_dir: str | Path,
     remote_dir: str | Path,
@@ -1832,49 +1794,35 @@ def sync_directory_to_ftp(
     timeout: int = 30,
     max_retries: int = 3,
 ) -> None:
-    """
-    Mirror a local directory to a remote FTPS server using LFTP.
+    """Upload a local directory to a remote FTPS server using LFTP (append-only).
 
-    Uploads new and modified files, removes remote files missing locally,
-    preserves excluded patterns, and passes passwords securely through the
-    LFTP_PASSWORD environment variable.
+    Uploads new and modified files without deleting remote files that are
+    absent locally (``--delete`` is intentionally omitted to prevent an
+    incomplete local directory from wiping remote archives or server-managed
+    metadata). Passes credentials through the ``LFTP_PASSWORD`` environment
+    variable.
 
-    Parameters
-    ----------
-    local_dir : str | Path
-        The local directory path to synchronize.
-    remote_dir : str | Path
-        The target directory path on the remote FTP server.
-    host : str
-        The FTP server hostname or IP address.
-    username : str
-        The FTP account username.
-    password : str
-        The FTP account password.
-    exclude_patterns : list[str] | str | None, optional
-        Glob patterns to ignore and protect from remote deletion (default is None).
-    log_file : str | Path | None, optional
-        Local file path where LFTP will log operations (default is None).
-    dry_run : bool, optional
-        Whether to simulate the mirror without transferring/deleting files
-        (default is False).
-    ssl_force : bool, optional
-        Whether to enforce FTP over TLS (default is True).
-    ssl_protect_data : bool, optional
-        Whether to encrypt the data channel (default is True).
-    parallel : int, optional
-        Number of parallel file transfers (default is 1).
-    timeout : int, optional
-        Connection and network timeout in seconds (default is 30).
-    max_retries : int, optional
-        Maximum number of connection retry attempts (default is 3).
+    Args:
+        local_dir: Local directory path to upload from.
+        remote_dir: Target directory path on the remote FTPS server.
+        host: FTP server hostname or IP address.
+        username: FTP account username.
+        password: FTP account password.
+        exclude_patterns: Glob pattern(s) to exclude from transfer.
+        log_file: Optional local file path where LFTP writes transfer logs.
+        dry_run: If ``True``, simulate the upload without transferring files.
+        ssl_force: Whether to enforce FTP over TLS. Defaults to ``True``.
+        ssl_protect_data: Whether to encrypt the data channel. Defaults to
+            ``True``.
+        parallel: Number of parallel file transfers. Defaults to ``1``.
+        timeout: Connection and network timeout in seconds. Defaults to ``30``.
+        max_retries: Maximum number of connection retries. Defaults to ``3``.
 
-    Raises
-    ------
-    FileNotFoundError
-        If LFTP is not installed or the local directory does not exist.
-    ValueError
-        If the LFTP command exits with a non-zero exit code.
+    Raises:
+        FileNotFoundError: If ``lftp`` is not installed or ``local_dir`` does
+            not exist.
+        ValueError: If any interpolated LFTP argument contains unsafe
+            characters or if ``lftp`` exits with a non-zero status code.
     """
     if not shutil.which("lftp"):
         _log.error("The 'lftp' binary was not found in PATH.")
@@ -1885,7 +1833,10 @@ def sync_directory_to_ftp(
         _log.error("Local directory does not exist: %s", local_path)
         raise FileNotFoundError(f"Local directory does not exist: {local_path}")
 
-    remote_path = Path(remote_dir).as_posix()
+    remote_path = _validate_lftp_arg("remote_dir", Path(remote_dir).as_posix())
+    safe_local = _validate_lftp_arg("local_dir", local_path.as_posix())
+    safe_host = _validate_lftp_arg("host", host)
+    safe_user = _validate_lftp_arg("username", username)
 
     if exclude_patterns is None:
         patterns: list[str] = []
@@ -1894,10 +1845,10 @@ def sync_directory_to_ftp(
     else:
         patterns = list(exclude_patterns)
 
+    # Strictly additive upload: intentionally omit '--delete' so remote files
+    # (historical profiles, deployment.json, wmoid.txt) are never deleted.
     mirror_opts = [
         "--reverse",
-        "--delete",
-        # "--only-newer",
         "--ignore-time",
         "--verbose",
     ]
@@ -1908,12 +1859,14 @@ def sync_directory_to_ftp(
     if parallel > 1:
         mirror_opts.append(f"--parallel={parallel}")
     for pat in patterns:
-        mirror_opts.append(f'--exclude-glob "{pat}"')
+        safe_pat = _validate_lftp_arg("exclude_patterns", pat)
+        mirror_opts.append(f'--exclude-glob "{safe_pat}"')
 
     if log_file:
         resolved_log = Path(log_file).expanduser().resolve()
         resolved_log.parent.mkdir(parents=True, exist_ok=True)
-        mirror_opts.append(f'--log="{resolved_log.as_posix()}"')
+        safe_log = _validate_lftp_arg("log_file", resolved_log.as_posix())
+        mirror_opts.append(f'--log="{safe_log}"')
 
     mirror_flags = " ".join(mirror_opts)
     ssl_force_str = "true" if ssl_force else "false"
@@ -1927,9 +1880,9 @@ def sync_directory_to_ftp(
     set ftp:ssl-force {ssl_force_str}
     set ftp:ssl-protect-data {ssl_data_str}
 
-    open -u "{username}" --env-password "{host}"
+    open -u "{safe_user}" --env-password "{safe_host}"
 
-    mirror {mirror_flags} "{local_path.as_posix()}" "{remote_path}"
+    mirror {mirror_flags} "{safe_local}" "{remote_path}"
 
     quit
     """
@@ -1937,7 +1890,7 @@ def sync_directory_to_ftp(
     env = dict(os.environ, LFTP_PASSWORD=password)
 
     _log.info(
-        "Starting LFTP mirror from %s to %s:%s (dry_run=%s)",
+        "Starting append-only LFTP upload from %s to %s:%s (dry_run=%s)",
         local_path,
         host,
         remote_path,
@@ -1958,7 +1911,7 @@ def sync_directory_to_ftp(
         _log.error("Error syncing via LFTP to %s: %s", host, retcode.stderr)
         raise ValueError(f"Unsuccessful LFTP sync with {host}: {retcode.stderr.strip()}")
 
-    _log.info("Successfully completed LFTP mirror to %s.", host)
+    _log.info("Successfully completed append-only LFTP upload to %s.", host)
     if retcode.stdout:
         for line in retcode.stdout.strip().splitlines():
             _log.info("LFTP: %s", line)
@@ -2024,3 +1977,162 @@ def rsync_from_sfmc(
         raise ValueError(f"Unsuccessful rsync with SFMC dockserver: {retcode.stderr.strip()}")
 
     _log.info("Successfully completed rsync from SFMC.")
+
+
+def download_from_sfmc(
+    local_dir: str | Path,
+    glider_name: str,
+    client_id: str,
+    client_secret: str,
+    *,
+    host: str = defaults.SFMC_HOST,
+    folder: str = "from-glider",
+    file_filter: str = "*",
+    verify_ssl: bool = False,
+    timeout: int = 120,
+) -> None:
+    """Download files for a glider from the SFMC REST API into a local directory.
+
+    Authenticates against ``POST /sfmc/api/signin`` using the provided API
+    client credentials, downloads a zip archive of matching files from
+    ``GET /sfmc/api/v1/download-glider-files/{glider_name}/{folder}``, and
+    extracts the archive into ``local_dir`` additively (existing local files
+    not present in the archive are preserved, and existing non-empty files are
+    never overwritten by 0-byte files).
+
+    Args:
+        local_dir: Local directory where downloaded files will be extracted.
+        glider_name: Glider name registered in SFMC (for example,
+            ``"calanus"``).
+        client_id: SFMC REST API client ID.
+        client_secret: SFMC REST API client secret.
+        host: SFMC server hostname. Defaults to ``defaults.SFMC_HOST``.
+        folder: Remote SFMC glider folder to download. Defaults to
+            ``"from-glider"``.
+        file_filter: Wildcard filter for files to download. Defaults to
+            ``"*"``.
+        verify_ssl: Whether to verify the SFMC TLS certificate chain. Defaults
+            to ``False`` because SFMC serves an incomplete/self-signed
+            certificate chain.
+        timeout: HTTP request timeout in seconds for the download. Defaults to
+            ``120``.
+
+    Raises:
+        ImportError: If ``requests`` is not installed.
+        ValueError: If authentication fails, the download fails, or the
+            response is not a valid zip archive.
+    """
+    try:
+        import requests
+        import urllib3
+    except ImportError as exc:
+        raise ImportError(
+            "The 'requests' package is required to download from the SFMC API. "
+            "Install it with `pip install 'esdglider[gcp]'`."
+        ) from exc
+
+    if not verify_ssl:
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+    target_path = Path(local_dir).expanduser().resolve()
+    target_path.mkdir(parents=True, exist_ok=True)
+
+    _log.info(
+        "Authenticating with SFMC REST API (%s) for glider %s",
+        host,
+        glider_name,
+    )
+    signin_url = f"https://{host}/sfmc/api/signin"
+    try:
+        signin_resp = requests.post(
+            signin_url,
+            json={"clientId": client_id, "secret": client_secret},
+            timeout=30,
+            verify=verify_ssl,
+        )
+        signin_resp.raise_for_status()
+        token = signin_resp.json()["token"]
+    except (requests.RequestException, KeyError, ValueError) as exc:
+        _log.error("SFMC REST API authentication failed: %s", exc)
+        raise ValueError(f"SFMC REST API authentication failed: {exc}") from exc
+
+    download_url = (
+        f"https://{host}/sfmc/api/v1/download-glider-files/"
+        f"{glider_name}/{folder}"
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    params = {"filter": file_filter}
+
+    _log.info(
+        "Downloading %s files for glider %s from SFMC REST API",
+        folder,
+        glider_name,
+    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        zip_path = Path(tmp_dir) / f"{glider_name}-{folder}.zip"
+        try:
+            with requests.get(
+                download_url,
+                headers=headers,
+                params=params,
+                stream=True,
+                timeout=timeout,
+                verify=verify_ssl,
+            ) as resp:
+                resp.raise_for_status()
+                with zip_path.open("wb") as out_f:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if chunk:
+                            out_f.write(chunk)
+        except requests.RequestException as exc:
+            _log.error("Error downloading from SFMC REST API: %s", exc)
+            raise ValueError(
+                f"Unsuccessful download from SFMC REST API: {exc}"
+            ) from exc
+
+        if not zipfile.is_zipfile(zip_path):
+            msg = (
+                f"SFMC REST API response for {glider_name}/{folder} "
+                "was not a valid zip archive"
+            )
+            _log.error(msg)
+            raise ValueError(msg)
+
+        extracted_count = 0
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                dest_path = (target_path / Path(member.filename).name).resolve()
+                if dest_path.parent != target_path:
+                    raise ValueError(
+                        f"Unsafe zip member path in SFMC archive: {member.filename}"
+                    )
+                if (
+                    member.file_size == 0
+                    and dest_path.exists()
+                    and dest_path.stat().st_size > 0
+                ):
+                    _log.warning(
+                        "Skipping 0-byte SFMC file '%s' to preserve existing "
+                        "non-empty local file.",
+                        dest_path.name,
+                    )
+                    continue
+                with zf.open(member, "r") as src, dest_path.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                extracted_count += 1
+
+    if extracted_count == 0:
+        _log.warning(
+            "SFMC archive for %s/%s contained 0 files; existing local files "
+            "were preserved.",
+            glider_name,
+            folder,
+        )
+    else:
+        _log.info(
+            "Successfully downloaded and extracted %d files from SFMC for %s.",
+            extracted_count,
+            glider_name,
+        )

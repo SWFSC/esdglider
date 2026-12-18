@@ -7,7 +7,7 @@ Centralized default settings and constants for ESD glider operations.
 # -----------------------------------------------------------------------------
 GCP_PROJECT_ID = "ggn-nmfs-swfscesd-prod-1"
 
-SECRET_ID_SFMC = "sfmc-swoodman"
+SECRET_ID_SFMC = "sfmc-api-gliderviewer"
 SECRET_ID_NGDAC = "ioos-ngdac-ftp"
 
 # -----------------------------------------------------------------------------
