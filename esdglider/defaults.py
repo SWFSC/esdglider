@@ -24,8 +24,6 @@ BUCKET_LOGS = "swfscesd-glider-logs"
 # Remote Servers & Endpoints
 # -----------------------------------------------------------------------------
 SFMC_HOST = "sfmc.webbresearch.com"
-SFMC_USER = "swoodman"
-SFMC_REMOTE_BASE_DIR = "/var/opt/sfmc-dockserver/stations/noaa/gliders"
 
 NGDAC_HOST = "gliders.ioos.us"
 NGDAC_USER = "aerd"
