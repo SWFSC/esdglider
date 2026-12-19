@@ -123,6 +123,12 @@ celerybeat.pid
 
 # Environments
 .env
+.env.*
+!.env.example
+!.env.template
+*.env
+!*.env.example
+!*.env.template
 .venv
 env/
 venv/
@@ -166,6 +172,42 @@ cython_debug/
 
 # Ignore database ~DSN files
 db/
+*.dsn
+
+# Secrets, credentials, and keys (NMFS GitHub Guide Section 8)
+secrets/
+.secrets/
+*.secret
+*.secrets
+credentials.json
+*-credentials.json
+client_secret*.json
+service_account*.json
+service-account*.json
+*service-account*.json
+authorized_user.json
+application_default_credentials.json
+adc.json
+gcp-key*.json
+*-key.json
+token.json
+token.pickle
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+.netrc
+_netrc
+*.htpasswd
+*.pgpass
+*.pwd
+*.passwd
 
 # Ignore cache files - don't need those in another place
 resources/example-data/cache

@@ -1,0 +1,77 @@
+title = "esdglider Gitleaks Configuration"
+
+[extend]
+# Keep all built-in gitleaks rules (GCP keys, GitHub tokens, private keys, API keys, etc.)
+# and layer repo-specific rules on top per NMFS GitHub Guide Section 8.2.3.1.
+useDefault = true
+
+[[rules]]
+id = "db-uri-credentials"
+description = "Database URI containing embedded credentials"
+regex = '''(?i)\b(?:mssql(?:\+\w+)?|postgresql(?:\+\w+)?|postgres|mysql(?:\+\w+)?|mariadb(?:\+\w+)?|oracle(?:\+\w+)?|mongodb(?:\+srv)?|redis|rediss)://[^/\s:'"@]+:([^/\s@'"]+)@[^\s'"]+'''
+secretGroup = 1
+keywords = ["://"]
+
+[[rules.allowlists]]
+description = "Ignore placeholder credentials"
+regexes = [
+  '''(?i)^(?:pass(?:word)?|pwd|secret|changeme|example|placeholder|your[_-]?password|\$\{[^}]+\}|<[^>]+>|\{[^}]+\})$''',
+]
+
+[[rules]]
+id = "odbc-connection-string-password"
+description = "ODBC / SQL Server connection string containing a password"
+regex = '''(?i)(?:DRIVER\s*=\s*\{[^}]+\}|SERVER\s*=|DATA\s+SOURCE\s*=)[^\n"']*;\s*(?:PWD|PASSWORD)\s*=\s*([^;\s"'`]+)'''
+secretGroup = 1
+keywords = ["pwd=", "password="]
+
+[[rules.allowlists]]
+description = "Ignore placeholder credentials"
+regexes = [
+  '''(?i)^(?:pass(?:word)?|pwd|secret|changeme|example|placeholder|your[_-]?password|\$\{[^}]+\}|<[^>]+>|\{[^}]+\})$''',
+]
+
+[[rules]]
+id = "url-embedded-credentials"
+description = "HTTP, FTP, FTPS, or SFTP URL containing embedded credentials"
+regex = '''(?i)\b(?:https?|ftps?|sftp)://[^/\s:'"@]+:([^/\s@'"]+)@[^\s'"]+'''
+secretGroup = 1
+keywords = ["://"]
+
+[[rules.allowlists]]
+description = "Ignore placeholder credentials"
+regexes = [
+  '''(?i)^(?:pass(?:word)?|pwd|secret|token|changeme|example|placeholder|\$\{[^}]+\}|<[^>]+>|\{[^}]+\})$''',
+]
+
+[[rules]]
+id = "sshpass-inline-password"
+description = "Hardcoded password passed directly to sshpass -p"
+regex = '''(?i)\bsshpass\s+(?:-p|--password)\s+(?:['"]([^'"$\n]{2,})['"]|([^\s'"`$]{2,}))'''
+keywords = ["sshpass"]
+
+[[rules]]
+id = "hardcoded-password-assignment"
+description = "Hardcoded literal password or client secret assignment"
+regex = '''(?i)\b(?:[a-z0-9_]*_)?(?:password|passwd|client_secret|api_secret|lftp_password|sshpass)\s*[:=]\s*['"]([^'"\n]{4,})['"]'''
+secretGroup = 1
+keywords = ["password", "passwd", "client_secret", "api_secret", "lftp_password", "sshpass"]
+
+[[rules.allowlists]]
+description = "Ignore placeholders, environment variable references, and format strings"
+regexes = [
+  '''(?i)^(?:pass(?:word)?|pwd|secret|changeme|example|placeholder|dummy|test(?:ing)?|none|null|true|false|your[_-]?(?:password|secret)|<[^>]+>|\$\{?[^}\s]+\}?|\{[^}]+\}|%[sdfr])$''',
+]
+
+[[rules]]
+id = "hardcoded-ip-endpoint"
+description = "Hardcoded IPv4 address used as a host, server, or network endpoint"
+regex = '''(?i)(?:(?:https?|ftps?|sftp|ssh)://(?:[^/\s@]+@)?|[a-z0-9._-]+@|\b(?:host|hostname|server|ip|ip_address|ip_addr|endpoint)\s*[:=]\s*['"])(\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b)'''
+secretGroup = 1
+keywords = ["http://", "https://", "ftp://", "ftps://", "sftp://", "ssh://", "@", "host", "server", "ip", "endpoint"]
+
+[[rules.allowlists]]
+description = "Ignore loopback, unspecified, and RFC 5737 documentation IPs"
+regexes = [
+  '''^(?:127\.0\.0\.1|0\.0\.0\.0|192\.0\.2\.\d+|198\.51\.100\.\d+|203\.0\.113\.\d+)$''',
+]

@@ -1,0 +1,75 @@
+name: Gitleaks Secret Scan
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitleaks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gitleaks:
+    name: Scan for secrets
+    runs-on: ubuntu-latest
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Gitleaks CLI (MIT-licensed, no org license required)
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
+          install_dir="${RUNNER_TEMP}/gitleaks"
+          mkdir -p "${install_dir}"
+          curl -fsSL -o "${install_dir}/${archive}" "${url}"
+          echo "${GITLEAKS_SHA256}  ${install_dir}/${archive}" | sha256sum -c -
+          tar -xzf "${install_dir}/${archive}" -C "${install_dir}" gitleaks
+          chmod +x "${install_dir}/gitleaks"
+          echo "${install_dir}" >> "${GITHUB_PATH}"
+          "${install_dir}/gitleaks" version
+
+      - name: Scan commit range for secrets
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            log_opts="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+          elif [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            log_opts="${PUSH_BEFORE}..${PUSH_AFTER}"
+          else
+            base_sha="$(git merge-base "origin/${DEFAULT_BRANCH}" "${PUSH_AFTER}" 2>/dev/null || true)"
+            if [ -n "${base_sha}" ] && [ "${base_sha}" != "${PUSH_AFTER}" ]; then
+              log_opts="${base_sha}..${PUSH_AFTER}"
+            else
+              log_opts="-1 ${PUSH_AFTER}"
+            fi
+          fi
+          echo "Scanning git commits with --log-opts=${log_opts}"
+          gitleaks git --no-banner --redact --verbose --config .gitleaks.toml --log-opts="${log_opts}" .
+
+      - name: Scan working tree for secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          gitleaks dir --no-banner --redact --verbose --config .gitleaks.toml .
