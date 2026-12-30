@@ -31,9 +31,6 @@ dependencies:
   - plotly
   - gsw
 
-  - rsync
-  - sshpass
-
   - pip:
     - dbdreader
     - python-dateutil
