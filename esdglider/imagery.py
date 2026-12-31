@@ -648,6 +648,7 @@ def get_sunrise_sunset(time, lat, lon):
     grp_avg = (
         df.groupby(pd.Grouper(key="time_local", freq="D"))
         .mean(numeric_only=False)
+        .dropna(subset=["lat", "lon"])
         .reset_index(drop=False)
     )
     grp_avg["time_utc"] = grp_avg["time_local"].dt.tz_convert("UTC")
